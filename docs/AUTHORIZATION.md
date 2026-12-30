@@ -86,8 +86,11 @@
    `cloud_api:disk.read` и `cloud_api:disk.write`. Проверьте [публичный
    Client ID](../src/auth/configuration.ts), разрешённый URI возврата и параметры.
    [Регистрация](https://yandex.ru/dev/id/doc/ru/register-client) · [Тип приложения](https://yandex.ru/dev/id/doc/ru/register-auth) · [PKCE](https://www.yandex.ru/dev/id/doc/ru/codes/code-url) · [Refresh](https://yandex.ru/dev/id/doc/ru/tokens/refresh-client).
-2. Для refresh production-сборка требует `YANDEX_OAUTH_CLIENT_SECRET` в
-   локальном окружении сборки или в `.env`, в CI — `YANDEX_OAUTH_CLIENT_SECRET_2_2_0`.
+2. Для автоматического продления доступа production-сборке нужен
+   `YANDEX_OAUTH_CLIENT_SECRET`. Локально задайте его в окружении сборки
+   или в `.env`. Для обеих релизных проверок создайте [секрет репозитория
+   в GitHub Actions](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-secrets)
+   с тем же именем и значением.
    Значение извлекаемо из `main.js`. Оно не защищает пользовательские токены.
    Не помещайте его в Git или отчёты. Без параметра сборка останавливается
    и на чистом раннере [Community Directory](https://docs.obsidian.md/community-directory/faq#Which-build-script-is-used-when-scanning).

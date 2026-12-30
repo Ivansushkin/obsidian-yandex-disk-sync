@@ -18,7 +18,10 @@ export function formatForceActivity(state: ForceFlowState): string {
 }
 
 /** A committed replacement can require recovery but can never be reported as rolled back. */
-export function formatForceResult(state: ForceFlowState): string {
+export function formatForceResult(
+	state: ForceFlowState,
+	recoveryMessage?: string,
+): string {
 	if (state.outcome === "success") {
 		if (state.direction === "from_remote") {
 			return (
@@ -33,38 +36,34 @@ export function formatForceResult(state: ForceFlowState): string {
 			successful: state.successful ?? 0,
 		});
 	}
-	if (state.failure) {
-		if (state.phase !== "preflight") {
-			return formatOperationFailure(
-				state.failure,
-				t(
-					state.outcome === "recovery-pending"
-						? "force.partial_result"
-						: "force.not_started",
-					{
+	if (state.outcome === "recovery-pending") {
+		const recovery = recoveryMessage ?? t("notice.force_resume_pending");
+		if (!state.failure) {
+			return recovery;
+		}
+		const summary =
+			state.phase === "preflight"
+				? ""
+				: t("force.partial_result", {
 						successful: state.successful ?? 0,
 						failed: state.failed ?? 1,
-					},
-				),
-			);
+					}) + " ";
+		if (state.failure.code === "upload-pending" && recoveryMessage) {
+			return summary + recovery;
 		}
-		if (state.outcome === "recovery-pending") {
-			return formatOperationFailure(
-				state.failure,
-				t("notice.force_resume_pending"),
-			);
-		}
-		const prefix =
-			state.outcome === "cleanup-pending"
-				? `${t("notice.force_finalization_pending")} `
-				: "";
-		return prefix + formatOperationFailure(state.failure);
+		return formatOperationFailure(state.failure, summary + recovery);
 	}
 	if (state.outcome === "cleanup-pending") {
-		return t("notice.force_finalization_pending");
+		const pending = t("notice.force_finalization_pending");
+		return state.failure
+			? formatOperationFailure(state.failure, pending)
+			: pending;
 	}
-	if (state.outcome === "recovery-pending") {
-		return t("notice.force_resume_pending");
+	if (state.failure) {
+		return formatOperationFailure(
+			state.failure,
+			state.phase === "preflight" ? undefined : t("force.not_started"),
+		);
 	}
 	if (state.errorCode === "force-backup-stale") {
 		return t("notice.force_backup_stale");

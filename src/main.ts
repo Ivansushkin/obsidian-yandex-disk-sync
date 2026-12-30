@@ -138,6 +138,9 @@ import {
 } from "./utils/logger";
 import { generateDeviceId, isExplicitHiddenPattern } from "./utils/path-utils";
 
+/** Progress carried only into the one replay of a rejected OAuth request. */
+type AuthorizationRetry = Pick<FailureSummary, "receivedFiles">;
+
 export default class YandexDiskSyncPlugin extends Plugin {
 	settings: YandexDiskSyncSettings = DEFAULT_SETTINGS;
 
@@ -232,6 +235,7 @@ export default class YandexDiskSyncPlugin extends Plugin {
 
 	private regularSyncStarted = false;
 	private automationReady = false;
+	private awaitingFileUpload = false;
 	private backupSweepScheduled = false;
 	private readonly pluginLoadStartedAt = Date.now();
 	private activeFullRuns = 0;
@@ -898,6 +902,26 @@ export default class YandexDiskSyncPlugin extends Plugin {
 		);
 	}
 
+	private canRefreshRejectedAuthorization(): boolean {
+		return Boolean(
+			this.yandexClient?.hasAuthenticationRejection() &&
+			this.settings.authMethod === "oauth" &&
+			this.settings.oauthAuthorization?.refreshToken,
+		);
+	}
+
+	private async renewRejectedAuthorization(
+		allowPausedResume = false,
+	): Promise<AuthorizationRetry | undefined> {
+		if (!this.canRefreshRejectedAuthorization()) {
+			return;
+		}
+		const { receivedFiles } = this.syncEngine.getState().failure ?? {};
+		return (await this.ensureFreshAuthorization(true, allowPausedResume))
+			? { receivedFiles }
+			: undefined;
+	}
+
 	/** Bind OAuth renewal to the current plugin lifetime and durable auth snapshot. */
 	private async ensureFreshAuthorization(
 		force = false,
@@ -978,7 +1002,13 @@ export default class YandexDiskSyncPlugin extends Plugin {
 			return true;
 		}
 		if (decision === "reauthorize") {
-			this.setAuthenticationBlock(t("notice.token_invalid"));
+			const count = rejected
+				? this.syncEngine.getState().failure?.receivedFiles
+				: undefined;
+			this.setAuthenticationBlock(
+				(count ? t("uploads.received", { count }) + " " : "") +
+					t("notice.token_invalid"),
+			);
 		} else if (decision === "temporary" || decision === "cooldown") {
 			this.lastRefreshDecision = decision;
 			this.mobileRecovery?.request("schedule");
@@ -1316,7 +1346,16 @@ export default class YandexDiskSyncPlugin extends Plugin {
 			this.syncEngine.onStateChange((state) => {
 				if (!state.sessionId && state.lastOutcome === "success") {
 					this.lastNotifiedSyncFailure = null;
-				} else if (!state.sessionId && state.lastOutcome === "error") {
+				} else if (
+					!state.sessionId &&
+					state.lastOutcome === "error" &&
+					!state.failure?.receiptCheck &&
+					!(
+						state.failure?.code === "authentication" &&
+						this.canRefreshRejectedAuthorization() &&
+						this.activeFullRuns
+					)
+				) {
 					const message = state.failure
 						? formatOperationFailure(state.failure)
 						: state.errorMessage;
@@ -1336,6 +1375,11 @@ export default class YandexDiskSyncPlugin extends Plugin {
 	private getSyncIndicatorContext(): SyncIndicatorContext {
 		const sync = this.syncEngine.getState();
 		const fullSyncInProgress = this.isFullSyncInProgress();
+		const renewing =
+			sync.failure?.code === "authentication" &&
+			!this.operationIssue &&
+			!this.lastRefreshDecision &&
+			this.canRefreshRejectedAuthorization();
 		return {
 			sync,
 			force: this.forceSyncController?.getState() ?? null,
@@ -1347,13 +1391,16 @@ export default class YandexDiskSyncPlugin extends Plugin {
 				(fullSyncInProgress ||
 					(sync.status === "syncing" &&
 						sync.sessionKind === "realtime")),
-			connection: this.getConnectionActivity(),
+			connection: renewing ? {} : this.getConnectionActivity(),
 			syncUnavailable:
 				this.isConfigurationBusy() ||
 				this.isAuthorizationPending() ||
 				!this.settings.yandexTokenSecret.trim(),
 			hasAuthorization: Boolean(this.settings.yandexTokenSecret.trim()),
 			manualSyncRequired: this.settings.manualSyncRequired,
+			receiptScheduled: this.awaitingFileUpload
+				? this.syncScheduler.isRunning
+				: undefined,
 			operationError: this.operationIssue?.message,
 			mobileRecovery: this.mobileRecovery?.getPresentation(),
 		};
@@ -1375,10 +1422,23 @@ export default class YandexDiskSyncPlugin extends Plugin {
 		this.updateSettingsStatusNotice();
 	}
 
-	/** Reattach the settings notices after a tab re-render. */
+	/** Anchor notices outside the scrolling content when Obsidian provides a tab frame. */
 	attachSettingsNotices(container: HTMLElement): void {
-		if (this.settingsStatusNotice) {
-			container.prepend(this.settingsStatusNotice.element);
+		const element = this.settingsStatusNotice?.element;
+		if (!element) {
+			return;
+		}
+		const frame = container.parentElement;
+		const framed = frame?.matches(
+			".setting-tab-screen, .vertical-tab-content-container",
+		);
+		element.classList.toggle("yd-settings-notices-framed", Boolean(framed));
+		if (frame && framed) {
+			if (element.parentElement !== frame) {
+				frame.appendChild(element);
+			}
+		} else {
+			container.prepend(element);
 		}
 	}
 
@@ -1461,32 +1521,25 @@ export default class YandexDiskSyncPlugin extends Plugin {
 	/** Resume automation only after a fresh startup-state classification. */
 	private async resumeSyncIfReady(
 		invocation?: StartupInvocation,
+		refreshRetry?: AuthorizationRetry,
 	): Promise<boolean> {
 		if (!invocation) {
 			if (this.activeResumePromise) {
 				return await this.activeResumePromise;
 			}
 			const run = async (): Promise<boolean> => {
-				for (let attempt = 0; attempt < 2; attempt++) {
-					if (
-						!(await this.ensureFreshAuthorization(
-							attempt > 0,
-							true,
-						))
-					) {
-						return false;
-					}
-					const resumed = await this.getStartup().runInvocation(
-						(owned) => this.resumeSyncIfReady(owned),
-					);
-					if (resumed) {
-						return true;
-					}
-					if (!this.yandexClient?.hasAuthenticationRejection()) {
-						return false;
-					}
+				if (!(await this.ensureFreshAuthorization(false, true))) {
+					return false;
 				}
-				return false;
+				const resume = (retry?: AuthorizationRetry) =>
+					this.getStartup().runInvocation((owned) =>
+						this.resumeSyncIfReady(owned, retry),
+					);
+				if (await resume()) {
+					return true;
+				}
+				const retry = await this.renewRejectedAuthorization(true);
+				return retry ? await resume(retry) : false;
 			};
 			const promise = run().finally(() => {
 				if (this.activeResumePromise === promise) {
@@ -1524,17 +1577,40 @@ export default class YandexDiskSyncPlugin extends Plugin {
 			}
 			this.syncEngine.resume();
 			resumed = true;
-			const result = await this.runFullSync(
+			let result = await this.runFullSync(
 				undefined,
 				false,
 				false,
 				invocation,
+				false,
+				refreshRetry,
 			);
+			// A receipt arrived between the watcher barrier and the full session.
+			// Drain its skipped events before deciding whether resume succeeded.
 			if (
-				!result?.success ||
-				this.unloaded ||
-				this.syncEngine.isSyncPaused()
+				result?.retryAfterReceipt &&
+				!this.unloaded &&
+				!this.syncEngine.isSyncPaused()
 			) {
+				invocation.invalidate();
+				result = await this.runFullSync(
+					{ epochRetry: true },
+					false,
+					false,
+					invocation,
+					false,
+					refreshRetry,
+				);
+			}
+			if (this.unloaded || this.syncEngine.isSyncPaused()) {
+				return false;
+			}
+			// Resume accepted the user's intent. Only a settled full may start the watcher.
+			if (result?.awaitingUpload && this.awaitingFileUpload) {
+				ready = true;
+				return true;
+			}
+			if (!result?.success) {
 				return false;
 			}
 			this.automationReady = true;
@@ -1551,9 +1627,8 @@ export default class YandexDiskSyncPlugin extends Plugin {
 				this.syncEngine.pause();
 			}
 			this.activeFullRuns--;
-			this.notifyManualActivity();
-			this.mobileRecovery?.notifyActivityChanged();
 			this.startAutomationIfReady();
+			this.notifyManualActivity();
 		}
 	}
 
@@ -1562,7 +1637,7 @@ export default class YandexDiskSyncPlugin extends Plugin {
 	 */
 	private async onLayoutReady(
 		invocation?: StartupInvocation,
-		refreshRetry = false,
+		refreshRetry?: AuthorizationRetry,
 	): Promise<void> {
 		if (this.mobileRecovery && !this.mobileRecovery.canStartAutomatic()) {
 			this.mobileRecovery.request("schedule");
@@ -1583,16 +1658,12 @@ export default class YandexDiskSyncPlugin extends Plugin {
 				return;
 			}
 			await this.getStartup().runInvocation((owned) =>
-				this.onLayoutReady(owned),
+				this.onLayoutReady(owned, refreshRetry),
 			);
-			if (
-				!refreshRetry &&
-				this.yandexClient?.hasAuthenticationRejection() &&
-				this.settings.authMethod === "oauth" &&
-				Boolean(this.settings.oauthAuthorization?.refreshToken) &&
-				(await this.ensureFreshAuthorization(true))
-			) {
-				await this.onLayoutReady(undefined, true);
+			const retry =
+				!refreshRetry && (await this.renewRejectedAuthorization());
+			if (retry) {
+				await this.onLayoutReady(undefined, retry);
 			}
 			return;
 		}
@@ -1643,7 +1714,7 @@ export default class YandexDiskSyncPlugin extends Plugin {
 			this.startAutomationIfReady();
 		}
 
-		await this.startSync(true, true, invocation);
+		await this.startSync(true, true, invocation, refreshRetry);
 	}
 
 	private async ensureStorageBinding(
@@ -1884,7 +1955,7 @@ export default class YandexDiskSyncPlugin extends Plugin {
 		forceFinalization = false,
 		invocation?: StartupInvocation,
 		mobileRecovery = false,
-		refreshRetry = false,
+		refreshRetry?: AuthorizationRetry,
 		admission = false,
 	): Promise<SyncResult | null> {
 		const requestedTrigger =
@@ -1924,6 +1995,7 @@ export default class YandexDiskSyncPlugin extends Plugin {
 				.finally(() => {
 					this.firstManualFullPromise = null;
 					this.startAutomationIfReady();
+					this.notifyManualActivity();
 				});
 			this.firstManualFullPromise = first;
 			return first;
@@ -1990,20 +2062,16 @@ export default class YandexDiskSyncPlugin extends Plugin {
 					admission,
 				),
 			);
-			if (
-				!refreshRetry &&
-				this.yandexClient?.hasAuthenticationRejection() &&
-				this.settings.authMethod === "oauth" &&
-				Boolean(this.settings.oauthAuthorization?.refreshToken) &&
-				(await this.ensureFreshAuthorization(true))
-			) {
+			const retry =
+				!refreshRetry && (await this.renewRejectedAuthorization());
+			if (retry) {
 				return await this.runFullSync(
 					options,
 					showProgressNotice,
 					forceFinalization,
 					undefined,
 					mobileRecovery,
-					true,
+					retry,
 					admission,
 				);
 			}
@@ -2082,16 +2150,34 @@ export default class YandexDiskSyncPlugin extends Plugin {
 				}
 				const recoveryGeneration = this.persistence.recoveryGeneration;
 				const result = await this.syncEngine.fullSync(
-					fullOptions,
+					refreshRetry?.receivedFiles
+						? {
+								...fullOptions,
+								receivedBeforeRefresh:
+									refreshRetry.receivedFiles,
+							}
+						: fullOptions,
 					this.forceRecovery?.direct ? undefined : invocation.reads,
 				);
 
+				if (
+					this.persistence.failed &&
+					result.failure?.code === "local-persistence"
+				) {
+					// A failed baseline save already blocked persistence. Keep its partial result.
+					this.presentOperationIssue(
+						"local-persistence",
+						formatOperationFailure(result.failure),
+					);
+					return result;
+				}
 				await this.persistPluginData();
 				if (result.success && recoveryGeneration !== undefined) {
 					this.persistence.completeRecovery(recoveryGeneration);
 				}
 				if (
 					!options?.epochRetry &&
+					!(result.retryAfterReceipt && this.activeResumePromise) &&
 					(result.deferred ||
 						result.errors.some(
 							(error) =>
@@ -2101,13 +2187,35 @@ export default class YandexDiskSyncPlugin extends Plugin {
 					this.queueEpochRecoveryFull({ ...options, trigger });
 				}
 
-				if (this.handleBlockingSyncResult(result)) {
+				if (
+					this.handleBlockingSyncResult(result, Boolean(refreshRetry))
+				) {
 					return result;
 				}
 				if (result.success) {
+					this.awaitingFileUpload = false;
 					fullSucceeded = ownFullAdmitted;
 					this.automationReady = true;
 					this.clearOperationIssue();
+				} else if (
+					result.awaitingUpload &&
+					!this.forceRecovery &&
+					!this.encryptionTransition
+				) {
+					this.awaitingFileUpload = true;
+				} else if (
+					this.awaitingFileUpload &&
+					!result.deferred &&
+					result.failure?.category !== "unavailable"
+				) {
+					this.awaitingFileUpload = false;
+					if (
+						!this.automationReady &&
+						!this.forceRecovery &&
+						!this.encryptionTransition
+					) {
+						this.syncScheduler.stop();
+					}
 				}
 				return result;
 			} catch (e) {
@@ -2137,9 +2245,8 @@ export default class YandexDiskSyncPlugin extends Plugin {
 				);
 			}
 			this.activeFullRuns--;
-			this.notifyManualActivity();
-			this.mobileRecovery?.notifyActivityChanged();
 			this.startAutomationIfReady();
+			this.notifyManualActivity();
 		});
 		this.activeFullPromise = promise;
 		this.activeFullTrigger = trigger;
@@ -2149,9 +2256,8 @@ export default class YandexDiskSyncPlugin extends Plugin {
 		this.activeManualFullPromise = promise.finally(() => {
 			if (this.activeManualFullPromise === trackedPromise) {
 				this.activeManualFullPromise = null;
-				this.notifyManualActivity();
-				this.mobileRecovery?.notifyActivityChanged();
 				this.startAutomationIfReady();
+				this.notifyManualActivity();
 			}
 		});
 		const trackedPromise = this.activeManualFullPromise;
@@ -2224,7 +2330,10 @@ export default class YandexDiskSyncPlugin extends Plugin {
 		this.notifyManualActivity();
 	}
 
-	private handleBlockingSyncResult(result: SyncResult): boolean {
+	private handleBlockingSyncResult(
+		result: SyncResult,
+		refreshRetry: boolean,
+	): boolean {
 		const blockingError = result.errors.find((error) =>
 			[
 				"unsupported-historical",
@@ -2243,7 +2352,12 @@ export default class YandexDiskSyncPlugin extends Plugin {
 		if (!blockingError) {
 			return false;
 		}
-
+		const refreshable =
+			blockingError.code === "authentication" &&
+			this.canRefreshRejectedAuthorization();
+		if (refreshable && !refreshRetry) {
+			return true;
+		}
 		this.stopRegularSync();
 		const noticeKey = {
 			"force-recovery-pending": "force.recovery_pending",
@@ -2258,8 +2372,14 @@ export default class YandexDiskSyncPlugin extends Plugin {
 			"encryption-blocked": null,
 			authentication: "notice.token_invalid",
 		}[blockingError.code ?? ""];
-		const message = noticeKey ? t(noticeKey) : blockingError.message;
+		const count = blockingError.failure?.receivedFiles;
+		const message =
+			(count ? t("uploads.received", { count }) + " " : "") +
+			(noticeKey ? t(noticeKey) : blockingError.message);
 		this.presentOperationIssue(blockingError.code ?? "unknown", message);
+		if (refreshable) {
+			this.notifySyncFailure(message);
+		}
 		logger.warn("Synchronization blocked", {
 			code: blockingError.code,
 		});
@@ -2455,8 +2575,19 @@ export default class YandexDiskSyncPlugin extends Plugin {
 					logger.error("Force workflow failed", { error }),
 			});
 			this.forceSyncController.subscribe((state) => {
-				modal?.render(state);
-				this.renderForceProgress(state);
+				const recovery =
+					!state.active &&
+					state.outcome === "recovery-pending" &&
+					state.replacementId &&
+					state.replacementId === this.forceRecovery?.id
+						? this.getRecoveryStatus()?.message
+						: undefined;
+				const result =
+					state.active || state.outcome === "cancelled"
+						? undefined
+						: formatForceResult(state, recovery);
+				modal?.render(state, result);
+				this.renderForceProgress(state, result);
 				this.startAutomationIfReady();
 			});
 		}
@@ -2467,117 +2598,70 @@ export default class YandexDiskSyncPlugin extends Plugin {
 		return this.forceSyncController?.isBusy() ?? false;
 	}
 
-	private reviewedUploads?: string;
-	async reviewPendingUploads(receive: boolean): Promise<void> {
-		const unavailable = () =>
-			this.isConfigurationBusy() ||
-			this.unloaded ||
-			this.persistence.failed ||
-			this.isAuthorizationPending() ||
-			this.syncEngine.isSyncPaused() ||
-			!this.settings.yandexTokenSecret.trim();
-		if (
-			unavailable() ||
-			!(await this.ensureFreshAuthorization()) ||
-			unavailable()
-		) {
-			return;
-		}
-		this.reviewedUploads = undefined;
-		const result = receive
-			? await this.syncEngine.receiveNewFilesWhilePending((count) => {
-					if (!this.unloaded) {
-						this.showSettingsNotice(
-							t("uploads.received", { count }),
-						);
-					}
-				})
-			: await this.syncEngine.checkPendingUploads();
-		if (this.unloaded) {
-			return;
-		}
-		if ("canReceiveNew" in result && result.canReceiveNew) {
-			this.reviewedUploads = this.indexManager.uploadStore
-				.getPendingUploads()
-				.map((item) => item.id)
-				.join(",");
-		}
-		const message = result.unresolved
-			? t("uploads.waiting", { count: result.unresolved })
-			: t("uploads.ready");
-		this.showSettingsNotice(
-			"downloaded" in result
-				? t("uploads.received", { count: result.downloaded }) +
-						" " +
-						message
-				: message,
-		);
-	}
-	/** Expose the outstanding work without leaking checkpoint contents to settings. */
+	/** Show only the actions that require a decision about a saved replacement. */
 	getRecoveryStatus() {
 		const state = this.forceRecovery;
 		const direct = state?.direct;
-		const uploads =
-			this.indexManager?.uploadStore?.getPendingUploads() ?? [];
-		const uploadCount = uploads.length;
+		if (!state) {
+			return null;
+		}
+		const blocked = (message: string) => ({
+			message,
+			restoreId: null,
+			id: null,
+		});
+		if (!direct || state.phase === "prepared") {
+			return blocked(t("force.legacy_recovery"));
+		}
+		if (
+			state.remotePath !== this.settings.remotePath ||
+			direct.configDir !== this.vaultAdapter.vault.configDir
+		) {
+			return blocked(t("force.storage_changed"));
+		}
+		const uploadCount =
+			this.indexManager.uploadStore.getPendingUploads().length;
 		const waitingForUpload = uploadCount > 0;
-		if (state && direct) {
-			const changed = forceSelectionChanged(
+		const direction = t(
+			state.direction === "from_local"
+				? "force.replace_remote"
+				: "force.replace_local",
+		);
+		const count =
+			direct.pendingDeletes.length +
+			direct.pendingFiles.length +
+			direct.pendingDirectories.length;
+		const remaining = t("force.remaining", {
+			direction,
+			count: String(count),
+		});
+		if (waitingForUpload) {
+			return blocked(
+				remaining + " " + t("uploads.waiting", { count: uploadCount }),
+			);
+		}
+		const restoreId =
+			direct.safety &&
+			!state.completion &&
+			forceSelectionChanged(
 				state,
 				this.settings,
 				this.vaultAdapter.vault.configDir,
-			);
-			const direction = t(
-				state.direction === "from_local"
-					? "force.replace_remote"
-					: "force.replace_local",
-			);
-			const count =
-				direct.pendingDeletes.length +
-				direct.pendingFiles.length +
-				direct.pendingDirectories.length;
-			return {
-				uploadCount,
-				canReceiveNew: false,
-				message:
-					t("force.remaining", { direction, count: String(count) }) +
-					" " +
-					(waitingForUpload
-						? t("uploads.waiting", { count: uploadCount })
-						: t(
-								!direct.safety
-									? "force.legacy_recovery"
-									: changed
-										? "force.selection_changed"
-										: "force.recovery_pending",
-							)),
-				restoreId:
-					!waitingForUpload &&
-					changed &&
-					direct.safety &&
-					direct.configDir === this.vaultAdapter.vault.configDir
-						? state.id
-						: null,
-				id:
-					!waitingForUpload && direct.canonicalReset
-						? state.id
-						: null,
-			};
-		}
-		if (waitingForUpload) {
-			return {
-				uploadCount,
-				canReceiveNew:
-					!state &&
-					!this.encryptionTransition &&
-					this.reviewedUploads ===
-						uploads.map((item) => item.id).join(","),
-				message: t("uploads.waiting", { count: uploadCount }),
-				id: null,
-				restoreId: null,
-			};
-		}
-		return null;
+			)
+				? state.id
+				: null;
+		const message = state.completion
+			? t("notice.force_finalization_pending")
+			: !direct.safety
+				? t("force.legacy_recovery")
+				: restoreId
+					? t("force.selection_changed")
+					: t("force.resume_on_sync");
+		return {
+			message: remaining + " " + message,
+			restoreId,
+			id: direct.canonicalReset ? state.id : null,
+		};
 	}
 
 	/** The same opt-in and durable settings checks apply to restoring a selection. */
@@ -2593,6 +2677,7 @@ export default class YandexDiskSyncPlugin extends Plugin {
 		) {
 			return;
 		}
+		const generation = this.authorizationScopeGeneration;
 		const patch = restoreForceSelection(state.direct.safety.selection);
 		if (
 			patch.hiddenPatternMode === "explicit" &&
@@ -2613,6 +2698,8 @@ export default class YandexDiskSyncPlugin extends Plugin {
 		}
 		if (
 			isCurrent() &&
+			!this.isAuthorizationPending() &&
+			generation === this.authorizationScopeGeneration &&
 			this.forceRecovery === state &&
 			this.getRecoveryStatus()?.restoreId === id
 		) {
@@ -2621,24 +2708,55 @@ export default class YandexDiskSyncPlugin extends Plugin {
 	}
 
 	/** Explicitly retire an obsolete local checkpoint only after verifying a completed successor. */
-	async retireSupersededForce(id: string): Promise<void> {
+	async retireSupersededForce(
+		id: string,
+		isViewCurrent: () => boolean,
+	): Promise<void> {
 		const state = this.forceRecovery;
+		if (!state || state.id !== id || this.isConfigurationBusy()) {
+			return;
+		}
+		const version = this.yandexClient.getReadConfigurationVersion();
+		const token = this.settings.yandexTokenSecret;
+		const method = this.settings.authMethod;
+		const grant =
+			method === "oauth"
+				? this.settings.oauthAuthorization?.grantId
+				: undefined;
+		const scope = this.authorizationScopeGeneration;
+		const codec = this.encryptionService;
+		const current = () =>
+			!this.unloaded &&
+			isViewCurrent() &&
+			!this.isAuthorizationPending() &&
+			this.forceRecovery === state &&
+			this.getRecoveryStatus()?.id === id &&
+			this.authorizationScopeGeneration === scope &&
+			this.encryptionService === codec &&
+			this.settings.authMethod === method &&
+			(method !== "oauth" ||
+				this.settings.oauthAuthorization?.grantId === grant) &&
+			this.yandexClient.getReadConfigurationVersion() ===
+				(grant && this.settings.yandexTokenSecret !== token
+					? version + 1
+					: version);
 		if (
-			!state ||
-			state.id !== id ||
-			this.isConfigurationBusy() ||
+			!current() ||
 			!(await this.ensureFreshAuthorization()) ||
 			this.isConfigurationBusy() ||
-			this.unloaded
+			!current()
 		) {
 			return;
 		}
 		this.configurationUpdatePending = true;
 		try {
 			await this.syncEngine.runExclusiveMaintenance(async () => {
+				if (!current()) {
+					return;
+				}
 				const deps = this.forceReplacementDependencies();
 				await prepareForceEpochConnection(deps, state);
-				if (this.unloaded || this.forceRecovery !== state) {
+				if (!current()) {
 					return;
 				}
 				await deps.persist(null);
@@ -2691,15 +2809,15 @@ export default class YandexDiskSyncPlugin extends Plugin {
 	}
 
 	/** Refresh shared status without creating operation-specific notifications. */
-	private renderForceProgress(state: ForceFlowState): void {
+	private renderForceProgress(state: ForceFlowState, result?: string): void {
 		if (
 			state.active ||
 			state.outcome === "success" ||
 			state.outcome === "cancelled"
 		) {
 			this.clearOperationIssue();
-		} else if (state.outcome) {
-			this.presentOperationIssue("force", formatForceResult(state));
+		} else if (state.outcome && result) {
+			this.presentOperationIssue("force", result);
 		}
 		this.syncIndicator?.update();
 		this.updateSettingsStatusNotice();
@@ -2722,6 +2840,7 @@ export default class YandexDiskSyncPlugin extends Plugin {
 		startup = false,
 		remoteReady = false,
 		invocation?: StartupInvocation,
+		refreshRetry?: AuthorizationRetry,
 	): Promise<void> {
 		if (this.mobileRecovery && !this.mobileRecovery.canStartAutomatic()) {
 			this.mobileRecovery.request("schedule");
@@ -2729,7 +2848,7 @@ export default class YandexDiskSyncPlugin extends Plugin {
 		}
 		if (!invocation) {
 			return await this.getStartup().runInvocation((owned) =>
-				this.startSync(startup, remoteReady, owned),
+				this.startSync(startup, remoteReady, owned, refreshRetry),
 			);
 		}
 		if (
@@ -2765,6 +2884,8 @@ export default class YandexDiskSyncPlugin extends Plugin {
 			false,
 			false,
 			invocation,
+			false,
+			refreshRetry,
 		);
 		if (
 			!result?.success ||
@@ -2991,7 +3112,10 @@ export default class YandexDiskSyncPlugin extends Plugin {
 					this.notifyManualActivity();
 				},
 				stopRegularSync: () => this.stopRegularSync(),
-				refreshAutomation: () => this.startAutomationIfReady(true),
+				refreshAutomation: () => {
+					this.startAutomationIfReady(true);
+					this.notifyManualActivity();
+				},
 				settingsSaveRejected: (error, stage) => {
 					this.remoteStateValidated = false;
 					if (!this.persistence.failed) {
@@ -3132,11 +3256,7 @@ export default class YandexDiskSyncPlugin extends Plugin {
 			}
 			return await operation();
 		} catch (error) {
-			if (
-				this.yandexClient.hasAuthenticationRejection() &&
-				this.settings.authMethod === "oauth" &&
-				this.settings.oauthAuthorization?.refreshToken
-			) {
+			if (this.canRefreshRejectedAuthorization()) {
 				await this.ensureFreshAuthorization(true);
 			}
 			this.presentOperationIssue(
@@ -3582,7 +3702,7 @@ export default class YandexDiskSyncPlugin extends Plugin {
 			return;
 		}
 		if (
-			!this.automationReady ||
+			(!this.automationReady && !this.awaitingFileUpload) ||
 			(this.regularSyncStarted && !refresh) ||
 			this.unloaded ||
 			this.persistence.failed ||
@@ -3608,12 +3728,22 @@ export default class YandexDiskSyncPlugin extends Plugin {
 		) {
 			return;
 		}
+		if (!this.automationReady) {
+			if (
+				this.settings.yandexTokenSecret &&
+				this.yandexClient.canAwaitFileUploads()
+			) {
+				this.syncScheduler.start();
+			}
+			return;
+		}
 		this.fileWatcher.start();
 		this.syncScheduler.start();
 		this.regularSyncStarted = true;
 	}
 
 	private stopRegularSync(): void {
+		this.awaitingFileUpload = false;
 		this.automationReady = false;
 		this.fileWatcher?.stop();
 		this.syncScheduler?.stop();

@@ -870,3 +870,45 @@ export async function runConfirmedForce(
 		? await current.engine.forceSyncFromLocal(options)
 		: await current.engine.forceSyncFromRemote(options);
 }
+
+/** Delay the first body for this target while other uploads proceed normally. */
+export function delayUpload(
+	disk: MemoryDisk,
+	target: string,
+	loseResponse = false,
+	onDispatch?: () => void,
+) {
+	const request = disk.request.bind(disk);
+	let apply: (() => Promise<unknown>) | undefined;
+	const held = {
+		puts: 0,
+		async apply() {
+			assert.ok(apply);
+			await apply();
+		},
+	};
+	disk.request = async (params, accepted) => {
+		const url = new URL(params.url);
+		if (
+			params.method === "PUT" &&
+			url.pathname === "/upload" &&
+			url.searchParams.get("path") === target &&
+			++held.puts === 1
+		) {
+			onDispatch?.();
+			apply = () => request(params, true);
+			if (loseResponse) {
+				throw new Error("No response after dispatch");
+			}
+			return {
+				status: 202,
+				json: {},
+				arrayBuffer: new ArrayBuffer(0),
+				text: "",
+				headers: {},
+			};
+		}
+		return request(params, accepted);
+	};
+	return held;
+}

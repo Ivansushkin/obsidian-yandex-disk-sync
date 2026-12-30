@@ -235,7 +235,7 @@ export class YandexDiskSyncSettingTab extends PluginSettingTab {
 		if (!this.getPatternPatch()) {
 			return false;
 		}
-		this.plugin.showSettingsNotice(t("settings.patterns_apply_hint"));
+		this.plugin.showSettingsNotice(t("settings.filters_action_blocked"));
 		return true;
 	}
 
@@ -1334,7 +1334,6 @@ export class YandexDiskSyncSettingTab extends PluginSettingTab {
 		setting
 			.setName("")
 			.setClass("sync-stacked-actions")
-			.setDesc(t("settings.force_sync_desc"))
 			.addButton((button) => {
 				this.forceButtons.push({ button, direction: "from_local" });
 				return button
@@ -1367,7 +1366,7 @@ export class YandexDiskSyncSettingTab extends PluginSettingTab {
 						void this.plugin.runForceSyncFromRemote();
 					});
 			});
-		this.updateActivity();
+		this.renderForceRecovery(setting);
 	}
 
 	private getEncryptionSettings(): SettingDefinitionRender[] {
@@ -1396,6 +1395,7 @@ export class YandexDiskSyncSettingTab extends PluginSettingTab {
 			),
 			this.defineSetting("settings.encryption_desc", (setting) => {
 				const migrationPending = this.plugin.isStableMigrationPending();
+				const generation = this.renderGeneration;
 				setting.addToggle((toggle) => {
 					this.encryptionToggle = toggle;
 					this.encryptionSpinner =
@@ -1410,10 +1410,13 @@ export class YandexDiskSyncSettingTab extends PluginSettingTab {
 							this.trackControl(control, false, true),
 						)
 						.onChange(async (value) => {
-							toggle.setValue(
-								this.plugin.settings.enableEncryption,
-							);
 							if (
+								!this.acceptToggleChange(
+									toggle,
+									generation,
+									value,
+									this.plugin.settings.enableEncryption,
+								) ||
 								this.isRemoteActionUnavailable() ||
 								this.hasUnappliedPatterns()
 							) {
@@ -1421,17 +1424,11 @@ export class YandexDiskSyncSettingTab extends PluginSettingTab {
 							}
 							await this.runSettingsAction(async (isCurrent) => {
 								try {
-									if (
-										value &&
-										!this.plugin.settings.enableEncryption
-									) {
+									if (value) {
 										await this.enableEncryptionFlow(
 											isCurrent,
 										);
-									} else if (
-										!value &&
-										this.plugin.settings.enableEncryption
-									) {
+									} else {
 										await this.disableEncryptionFlow(
 											isCurrent,
 										);
@@ -1537,7 +1534,12 @@ export class YandexDiskSyncSettingTab extends PluginSettingTab {
 					resolve,
 				).open(),
 			);
-			if (!choice || !current()) {
+			if (
+				!choice ||
+				!current() ||
+				this.hasUnappliedPatterns() ||
+				this.plugin.isAuthorizationPending()
+			) {
 				return;
 			}
 			if (kind === "restore") {
@@ -1549,22 +1551,22 @@ export class YandexDiskSyncSettingTab extends PluginSettingTab {
 					this.renderSettings(false);
 				}
 			} else {
-				await this.plugin.retireSupersededForce(id);
+				// The confirmed task owns its connection checks across a token rotation.
+				const generation = this.renderGeneration;
+				await this.plugin.retireSupersededForce(
+					id,
+					() =>
+						this.displayed &&
+						generation === this.renderGeneration &&
+						!this.getPatternPatch(),
+				);
 			}
 		});
 	}
 
-	/** Keep the row mounted so a new or resolved receipt never rebuilds the tab. */
-	private renderRecoverySettings(setting: Setting): void {
+	/** Keep replacement decisions beside the Force controls as the operation changes. */
+	private renderForceRecovery(setting: Setting): void {
 		let pending: ReturnType<YandexDiskSyncPlugin["getRecoveryStatus"]>;
-		const review = async (receive: boolean) => {
-			if (receive && this.hasUnappliedPatterns()) {
-				return;
-			}
-			await this.runSettingsAction(() =>
-				this.plugin.reviewPendingUploads(receive),
-			);
-		};
 		const action = (label: string, click: () => Promise<void>) => {
 			const button = new ButtonComponent(setting.controlEl)
 				.setButtonText(t(label))
@@ -1572,18 +1574,6 @@ export class YandexDiskSyncSettingTab extends PluginSettingTab {
 			this.trackControl(button, false, true);
 			return button.buttonEl;
 		};
-		action("force.check_again", async () => {
-			if (pending?.uploadCount) {
-				await review(false);
-			} else if (pending) {
-				await this.runFullSyncFromSettings();
-			}
-		});
-		const receive = action("uploads.receive", async () => {
-			if (pending?.canReceiveNew) {
-				await review(true);
-			}
-		});
 		const restore = action("force.restore", async () => {
 			if (pending?.restoreId) {
 				await this.confirmRecoveryAction(pending.restoreId, "restore");
@@ -1597,11 +1587,14 @@ export class YandexDiskSyncSettingTab extends PluginSettingTab {
 		this.refreshRecovery = () => {
 			const previous = pending;
 			pending = this.plugin.getRecoveryStatus();
-			setting.settingEl.toggle(Boolean(pending));
-			if (pending && pending.message !== previous?.message) {
-				setting.setDesc(pending.message);
+			if (
+				previous === undefined ||
+				pending?.message !== previous?.message
+			) {
+				setting.setDesc(
+					pending?.message ?? t("settings.force_sync_desc"),
+				);
 			}
-			receive.toggle(Boolean(pending?.canReceiveNew));
 			restore.toggle(Boolean(pending?.restoreId));
 			retire.toggle(Boolean(pending?.id));
 		};
@@ -1610,11 +1603,12 @@ export class YandexDiskSyncSettingTab extends PluginSettingTab {
 
 	private getFilterSettings(): SettingDefinitionRender[] {
 		return [
-			this.defineSetting("force.check_again", (setting) =>
-				this.renderRecoverySettings(setting),
-			),
 			this.defineSetting("settings.include_patterns", (setting) => {
-				setting.setDesc(t("settings.include_patterns_desc"));
+				setting.setDesc(
+					t("settings.include_patterns_desc", {
+						configDir: this.app.vault.configDir,
+					}),
+				);
 				this.renderPatternField(
 					setting,
 					"syncPatterns",
@@ -1623,9 +1617,6 @@ export class YandexDiskSyncSettingTab extends PluginSettingTab {
 			}),
 			this.defineSetting("settings.exclude_patterns", (setting) => {
 				setting.setDesc(t("settings.exclude_patterns_desc"));
-				setting.descEl.createEl("p", {
-					text: t("settings.patterns_apply_hint"),
-				});
 				this.renderPatternField(
 					setting,
 					"excludePatterns",
@@ -1640,14 +1631,29 @@ export class YandexDiskSyncSettingTab extends PluginSettingTab {
 		];
 	}
 
+	/** Restore the published value during confirmation. Obsidian may fire onChange again. */
+	private acceptToggleChange(
+		toggle: ToggleComponent,
+		generation: number,
+		value: boolean,
+		saved: boolean,
+	): boolean {
+		if (
+			value === saved ||
+			!this.displayed ||
+			generation !== this.renderGeneration
+		) {
+			return false;
+		}
+		toggle.setValue(saved);
+		return true;
+	}
+
 	/** Explain the effect of the draft without inspecting vault contents. */
 	private renderHiddenFilter(setting: Setting): void {
 		const generation = this.renderGeneration;
 		setting.setDesc(t("settings.sync_hidden_desc"));
 		setting.descEl.addClass("yd-hidden-filter");
-		const pending = setting.descEl.createDiv({
-			attr: { role: "status" },
-		});
 		const summary = setting.descEl.createDiv();
 		const activate = new ButtonComponent(setting.descEl)
 			.setButtonText(t("settings.hidden_pattern_apply"))
@@ -1686,11 +1692,6 @@ export class YandexDiskSyncSettingTab extends PluginSettingTab {
 				lastDraft = this.patternDraft;
 				toggle.setValue(settings.syncHiddenFiles);
 				const patch = this.getPatternPatch();
-				if (Boolean(patch) !== Boolean(pending.textContent)) {
-					pending.setText(
-						patch ? t("settings.patterns_unsaved") : "",
-					);
-				}
 				const rules = this.explicitPatterns(
 					patch?.syncPatterns ?? settings.syncPatterns,
 				);
@@ -1711,9 +1712,7 @@ export class YandexDiskSyncSettingTab extends PluginSettingTab {
 						: pattern;
 				const key = legacy
 					? "settings.hidden_pattern_legacy"
-					: patch
-						? "settings.hidden_pattern_draft"
-						: "settings.hidden_pattern_active";
+					: "settings.hidden_pattern_active";
 				const broad = rules.some(
 					(rule) => rule === ".*/**" || rule === ".*",
 				);
@@ -1727,20 +1726,19 @@ export class YandexDiskSyncSettingTab extends PluginSettingTab {
 			this.refreshFilters();
 			this.trackControl(toggle);
 			toggle.onChange(async (value) => {
-				toggle.setValue(this.plugin.settings.syncHiddenFiles);
-				if (!this.displayed || generation !== this.renderGeneration) {
+				if (
+					!this.acceptToggleChange(
+						toggle,
+						generation,
+						value,
+						this.plugin.settings.syncHiddenFiles,
+					)
+				) {
 					return;
 				}
 				await this.runSettingsAction(async (current) => {
 					const draft = this.patternDraft;
-					if (
-						value &&
-						!(await confirmHiddenSync(
-							this.app,
-							false,
-							Boolean(this.getPatternPatch()),
-						))
-					) {
+					if (value && !(await confirmHiddenSync(this.app, false))) {
 						return;
 					}
 					if (

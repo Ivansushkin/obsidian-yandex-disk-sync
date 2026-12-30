@@ -2,14 +2,24 @@ import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { Platform, type RequestUrlParam } from "obsidian";
 import { SHARED_YANDEX_OAUTH } from "../src/auth/configuration";
+import type { OAuthResponse } from "../src/auth/yandex-authorization";
 import { readRemoteStorageScope } from "../src/sync/local/storage-scope";
 import { settingsHost } from "./helpers/settings-host";
-import { MemoryDisk, bytes, device } from "./helpers/sync-flow";
+import { MemoryDisk, bytes, device, delayUpload } from "./helpers/sync-flow";
 import { encryptionFlow } from "./helpers/encryption-flow";
 import { afterTest } from "./helpers/test-context";
 import { deferred } from "./helpers/deferred";
 import { StorageBindingController } from "../src/sync/local/storage-binding";
 import { SyncScheduler } from "../src/sync/scheduler";
+import { BackupManager } from "../src/backup/backup-manager";
+import { YandexDiskSyncSettingTab } from "../src/settings";
+import { DecisionModal } from "../src/ui/decision-modal";
+import { getSyncPresentation } from "../src/ui/sync-status-presentation";
+import { t as translate } from "../src/i18n";
+import {
+	prepareForceReplacement,
+	confirmForceReplacementPlan,
+} from "../src/sync/workflows/force-replacement";
 
 /** Replace only native registration, browser opening and token HTTP for the real host workflow. */
 function wireAuthorization(
@@ -34,7 +44,9 @@ function wireAuthorization(
 		__obsidianRequestUrl: (params: RequestUrlParam) => Promise<unknown>;
 	};
 	const previousRequest = transport.__obsidianRequestUrl;
-	let tokenResponder = async (_params: RequestUrlParam) => ({
+	let tokenResponder = async (
+		_params: RequestUrlParam,
+	): Promise<OAuthResponse> => ({
 		status: 200,
 		json: {
 			access_token: "synthetic-oauth",
@@ -118,6 +130,18 @@ test("OAuth full renews before expiry and resumes after HTTP 401", async (t) => 
 	};
 	const previous = transport.__obsidianRequestUrl;
 	let rejectOnce = true;
+	let requestedSignIn = false;
+	afterTest(
+		t,
+		plugin.onSyncActivityChange(() => {
+			const view = getSyncPresentation(
+				plugin["getSyncIndicatorContext"](),
+			);
+			requestedSignIn ||= view.detail.includes(
+				translate("notice.token_invalid"),
+			);
+		}),
+	);
 	transport.__obsidianRequestUrl = async (params) => {
 		if (rejectOnce && params.url.includes("/v1/disk/resources")) {
 			rejectOnce = false;
@@ -134,6 +158,7 @@ test("OAuth full renews before expiry and resumes after HTTP 401", async (t) => 
 	try {
 		assert.equal((await plugin.runFullSync())?.success, true);
 		assert.equal(refreshes, 2);
+		assert.equal(requestedSignIn, false);
 		assert.equal(
 			plugin.settings.oauthAuthorization?.refreshToken,
 			"rotated-2",
@@ -141,6 +166,210 @@ test("OAuth full renews before expiry and resumes after HTTP 401", async (t) => 
 	} finally {
 		transport.__obsidianRequestUrl = previous;
 	}
+});
+
+test("OAuth recovery keeps the received count across renewal and a rejected replay", async (t) => {
+	for (const outcome of ["expired", "denied", "recovered"]) {
+		const { plugin, a, disk, dispose } = await settingsHost(t);
+		a.index.getLocalIndex().remoteScope = await readRemoteStorageScope(
+			a.client,
+			"vault",
+		);
+		const peer = device(disk, "other", null);
+		afterTest(t, () => peer.stop());
+		const browser = wireAuthorization(t, plugin);
+		await plugin.beginAuthorization();
+		await browser.submit("synthetic-code");
+		await plugin.runFullSync();
+		await peer.full();
+		const held = delayUpload(disk, "vault/note.md");
+		a.vault.put("note.md", bytes("waiting"));
+		assert.equal((await a.engine.fullSync()).awaitingUpload, true);
+		peer.vault.put("first.md", bytes("first"));
+		peer.vault.put("second.md", bytes("second"));
+		await peer.full();
+		let renewed = false;
+		let prematurePrompt = false;
+		browser.setTokenResponder(async () => {
+			const view = getSyncPresentation(
+				plugin["getSyncIndicatorContext"](),
+			);
+			prematurePrompt =
+				view.detail.includes(translate("failure.next.access")) ||
+				view.detail.includes(translate("notice.token_invalid"));
+			renewed = true;
+			return outcome === "expired"
+				? { status: 400, json: { error: "invalid_grant" } }
+				: {
+						status: 200,
+						json: {
+							access_token: "synthetic-new",
+							refresh_token: "synthetic-rotated",
+							token_type: "bearer",
+							expires_in: 3600,
+						},
+					};
+		});
+		const transport = globalThis as unknown as {
+			__obsidianRequestUrl: (params: RequestUrlParam) => Promise<unknown>;
+		};
+		const previous = transport.__obsidianRequestUrl;
+		transport.__obsidianRequestUrl = async (params) => {
+			if (
+				params.url.includes("second.md") &&
+				(!renewed || outcome === "denied")
+			) {
+				return {
+					status: renewed ? 403 : 401,
+					json: { error: "unauthorized" },
+					arrayBuffer: new ArrayBuffer(0),
+					text: "",
+				};
+			}
+			return previous(params);
+		};
+		try {
+			await plugin.runFullSync();
+			assert.equal(renewed, true);
+			assert.equal(prematurePrompt, false);
+			a.assertLocal("first.md", "first");
+			const view = getSyncPresentation(
+				plugin["getSyncIndicatorContext"](),
+			);
+			assert.equal(view.hasError, outcome !== "recovered");
+			assert.equal(
+				view.detail.includes(translate("notice.token_invalid")),
+				outcome !== "recovered",
+			);
+			assert.ok(
+				view.detail.includes(
+					translate("uploads.received", {
+						count: outcome === "recovered" ? 2 : 1,
+					}),
+				),
+				outcome,
+			);
+			assert.equal(held.puts, 1);
+		} finally {
+			transport.__obsidianRequestUrl = previous;
+			await dispose();
+		}
+	}
+});
+
+test("one Force confirmation survives renewal of the same grant but not a closed tab", async (t) => {
+	const { plugin, a } = await settingsHost(t);
+	a.index.getLocalIndex().remoteScope = await readRemoteStorageScope(
+		a.client,
+		"vault",
+	);
+	const browser = wireAuthorization(t, plugin);
+	await plugin.beginAuthorization();
+	await browser.submit("synthetic-code");
+	await plugin.runFullSync();
+	plugin["backupManager"] = new BackupManager(
+		a.client,
+		a.adapter,
+		plugin.settings,
+	);
+	const plan = await prepareForceReplacement(
+		plugin["forceReplacementDependencies"](),
+		"from_local",
+	);
+	assert.ok(plan);
+	confirmForceReplacementPlan(plan);
+	plugin["forceRecovery"] = plan.recovery;
+	plan.recovery.phase = "applying";
+	plan.recovery.direct!.canonicalReset = true;
+	const tab = new YandexDiskSyncSettingTab(plugin.app, plugin);
+	tab["displayed"] = true;
+	let confirmations = 0;
+	let approve = true;
+	afterTest(t, () => {
+		Reflect.deleteProperty(DecisionModal.prototype, "open");
+	});
+	DecisionModal.prototype.open = function () {
+		confirmations++;
+		this["finish"](approve ? "yes" : null);
+	};
+	let checks = 0;
+	a.index.downloadEncryptionManifest = async () => {
+		checks++;
+		throw new Error("No verified successor");
+	};
+	const grant = plugin.settings.oauthAuthorization!.grantId;
+	const changes = ["renew", "draft", "task", "root", "close"] as const;
+	for (const [index, change] of changes.entries()) {
+		const close = change === "close";
+		plugin.settings.oauthAuthorization!.expiresAt = Date.now() + 1000;
+		const previous = plugin.getBackupManager().getConfigurationGeneration();
+		browser.setTokenResponder(async () => {
+			if (close) {
+				tab["displayed"] = false;
+				tab["renderGeneration"]++;
+			} else if (change === "task") {
+				plugin["forceRecovery"] = { ...plan.recovery };
+			} else if (change === "root") {
+				a.client.setRemotePath("other");
+				a.client.setRemotePath("vault");
+			} else if (change === "draft") {
+				tab["patternDraft"] = {
+					syncPatterns: "notes/**",
+					excludePatterns: "",
+				};
+			}
+			return {
+				status: 200,
+				json: {
+					access_token: "renewed-" + String(index),
+					refresh_token: "rotated-" + String(index),
+					token_type: "bearer",
+					expires_in: 3600,
+				},
+			};
+		});
+		await tab["confirmRecoveryAction"](plan.recovery.id, "retire");
+		assert.ok(
+			plugin.getBackupManager().getConfigurationGeneration() > previous,
+		);
+		assert.ok(plugin.settings.oauthAuthorization?.grantId === grant);
+		assert.equal(confirmations, index + 1);
+		assert.equal(checks, 1);
+		assert.ok(plugin["forceRecovery"]);
+		plugin["forceRecovery"] = plan.recovery;
+		tab["patternDraft"] = null;
+	}
+	tab["displayed"] = true;
+	plugin.settings.oauthAuthorization!.expiresAt = Date.now() + 1000;
+	let renewals = 0;
+	browser.setTokenResponder(async () => {
+		renewals++;
+		plugin.settings.oauthAuthorization = {
+			...plugin.settings.oauthAuthorization!,
+			grantId: "other-grant",
+		};
+		return {
+			status: 200,
+			json: {
+				access_token: "synthetic-revoked",
+				token_type: "bearer",
+				expires_in: 3600,
+			},
+		};
+	});
+	approve = false;
+	await tab["confirmRecoveryAction"](plan.recovery.id, "retire");
+	assert.equal(renewals, 0);
+	approve = true;
+	await tab["confirmRecoveryAction"](plan.recovery.id, "retire");
+	assert.equal(renewals, 1);
+	assert.equal(checks, 1);
+	plugin.settings.authMethod = "manual";
+	plugin.settings.oauthAuthorization = null;
+	await tab["confirmRecoveryAction"](plan.recovery.id, "retire");
+	assert.equal(renewals, 1);
+	assert.equal(checks, 2);
+	assert.ok(plugin["forceRecovery"] === plan.recovery);
 });
 
 test("paused OAuth sync refreshes an expiring grant before resuming once", async (t) => {

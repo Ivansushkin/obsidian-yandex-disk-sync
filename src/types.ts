@@ -677,6 +677,10 @@ export interface SyncOperation {
 }
 
 export interface SyncResult {
+	/** This run stopped only to await accepted, owned file uploads. */
+	awaitingUpload?: true;
+	/** The last receipt cleared after watcher preparation skipped queued work. */
+	retryAfterReceipt?: true;
 	/** Work retained after a verified concurrent change; not an error or a completed reconciliation. */
 	deferred?: boolean;
 	/** Exact event signatures covered by a completed replacement receive. */

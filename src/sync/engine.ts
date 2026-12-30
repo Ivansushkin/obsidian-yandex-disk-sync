@@ -1,11 +1,15 @@
 import type { TFile } from "obsidian";
 import { computeSha256 } from "../utils/hash-utils";
-import { EncryptionReplacementRevokedError } from "../crypto/replacement";
+import { sameIndexValue } from "./canonical/transaction-rules";
+import {
+	freezeSelection,
+	EncryptionReplacementRevokedError,
+} from "../crypto/replacement";
 import type { RemoteAuthorityObservation } from "./canonical/manager";
 import { VaultAdapter } from "../api/vault-adapter";
 import { YandexDiskClient } from "../api/yandex-client";
 import type { FailureSummary, RetryProgress } from "../errors";
-import { isConcurrentSyncChange } from "../errors";
+import { isConcurrentSyncChange, RemoteReadInterruptedError } from "../errors";
 import { t } from "../i18n";
 import type {
 	SyncPhase,
@@ -32,6 +36,7 @@ import type {
 	SyncEventCallback,
 	SyncGuardCallback,
 	SyncGuardResult,
+	SyncPreparation,
 	SyncLifecycleContext,
 	SyncLifecycleOutcome,
 	SyncRunOptions,
@@ -78,7 +83,6 @@ import { UploadPendingError } from "../errors";
 import {
 	isInterruptedFile,
 	isOrdinaryFileUpload,
-	type UploadReview,
 } from "./local/pending-uploads";
 import * as fullSync from "./workflows/full";
 export type {
@@ -145,7 +149,9 @@ export class SyncEngine {
 		(context: SyncLifecycleContext) => void | Promise<void>
 	> = [];
 	private syncPrepareCallbacks: Array<
-		(context: SyncLifecycleContext) => void | Promise<void>
+		(
+			context: SyncLifecycleContext,
+		) => SyncPreparation | Promise<SyncPreparation>
 	> = [];
 	private syncResumeCallbacks: Array<
 		(outcome: SyncLifecycleOutcome) => void | Promise<void>
@@ -336,7 +342,9 @@ export class SyncEngine {
 
 	/** Register local preparation that must finish before a full session queues. */
 	onSyncPrepare(
-		callback: (context: SyncLifecycleContext) => void | Promise<void>,
+		callback: (
+			context: SyncLifecycleContext,
+		) => SyncPreparation | Promise<SyncPreparation>,
 	): () => void {
 		this.syncPrepareCallbacks.push(callback);
 		return () => {
@@ -381,10 +389,34 @@ export class SyncEngine {
 		};
 	}
 
-	/**
-	 * Update settings
-	 */
+	/** Replacing UI settings must not revoke a file creation already in flight. */
+	private receiveScope(settings: YandexDiskSyncSettings) {
+		return {
+			selection: freezeSelection(
+				settings,
+				this.vaultAdapter.vault.configDir,
+			),
+			deviceId: settings.deviceId,
+			remotePath: settings.remotePath,
+			enableEncryption: settings.enableEncryption,
+			encryptionSalt: settings.encryptionSalt,
+			encryptionProfileId: settings.encryptionProfileId,
+			encryptionRevision: settings.encryptionRevision,
+		};
+	}
+
+	private activeReceiveScope?: ReturnType<SyncEngine["receiveScope"]>;
+
 	updateSettings(settings: YandexDiskSyncSettings): void {
+		if (
+			this.activeReceiveScope &&
+			!sameIndexValue(
+				this.activeReceiveScope,
+				this.receiveScope(settings),
+			)
+		) {
+			this.activeReceiveScope = undefined;
+		}
 		this.settings = settings;
 	}
 
@@ -415,57 +447,81 @@ export class SyncEngine {
 		this.pendingWatcherPaths = read;
 	}
 
-	/** A partial receive never settles the watcher, advances a revision or resumes Force. */
-	receiveNewFilesWhilePending(onPartial?: (count: number) => void): Promise<{
-		downloaded: number;
-		unresolved: number;
-	}> {
+	/** A pending upload allows only independent creates, never full settlement. */
+	private async recoverFullUploads(
+		context: SyncLifecycleContext,
+		result: SyncResult,
+		assertCurrent?: () => void,
+	): Promise<void> {
 		const lifetime = this.createReadLifetimeGuard();
-		const current = () => {
-			lifetime();
+		const scope = this.receiveScope(this.settings);
+		this.activeReceiveScope = scope;
+		const current = (phase?: "verified") => {
+			// Pause revokes further I/O, but a verified create still belongs to this session.
+			if (this.isPaused) {
+				if (phase !== "verified") {
+					throw new RemoteReadInterruptedError();
+				}
+			} else {
+				lifetime();
+				assertCurrent?.();
+			}
 			if (
-				this.isPaused ||
-				this.getHighestPriorityExternalBlock() ||
-				this.forceReplacementPorts?.getRecovery?.()
+				this.isStopped() ||
+				this.coordinator.getActiveSession()?.id !== context.sessionId ||
+				this.activeReceiveScope !== scope ||
+				scope.selection.configDir !== this.vaultAdapter.vault.configDir
 			) {
 				throw new UploadPendingError();
 			}
 		};
-		return this.coordinator.run("maintenance", async () => {
+		const read = this.indexManager.createCanonicalReadSession(
+			current,
+			true,
+		);
+		try {
+			const report = await this.yandexClient.inspectPendingUploads(
+				current,
+				true,
+				read,
+			);
 			current();
-			const report =
-				await this.yandexClient.inspectPendingUploads(current);
-			const context = this.getSyncLifecycleContext();
-			this.recordSessionOutcome(context.sessionId, true);
 			if (!report.unresolved) {
-				return { downloaded: 0, unresolved: 0 };
+				return;
 			}
 			if (
-				!report.canReceiveNew ||
-				!this.pendingWatcherPaths ||
-				!this.indexSaveCallback
+				report.canReceiveNew &&
+				this.pendingWatcherPaths &&
+				this.indexSaveCallback
 			) {
-				throw new UploadPendingError();
-			}
-			try {
+				const guard = (phase?: "verified") => {
+					current(phase);
+					if (
+						this.getHighestPriorityExternalBlock() ||
+						this.forceReplacementPorts?.getRecovery?.()
+					) {
+						throw new UploadPendingError();
+					}
+				};
+				guard();
+				// The full session resumes the watcher in its finally block.
 				await this.notifySyncPauseCallbacks(context);
-				current();
-				const downloaded = await receiveIndependentFiles(
+				await receiveIndependentFiles(
 					this.fullSyncDependencies(),
 					this.indexManager.uploadStore.getPendingUploads(),
 					this.pendingWatcherPaths,
-					current,
-					{ onPartial },
+					guard,
+					result,
+					read,
 				);
-				return { downloaded, unresolved: report.unresolved };
-			} finally {
-				this.expectedWatcherEvents.clear();
-				await this.notifySyncResumeCallbacks({
-					...context,
-					success: false,
-				});
+				guard();
+				throw new UploadPendingError(true);
 			}
-		});
+			throw new UploadPendingError();
+		} finally {
+			read.close();
+			this.activeReceiveScope = undefined;
+		}
 	}
 
 	hasInterruptedUpload(): boolean {
@@ -477,60 +533,38 @@ export class SyncEngine {
 	}
 
 	/** Pre-full renames and deletions must pass the same admission check as full sync. */
-	async prepareWatcherDrain(): Promise<void> {
+	async prepareWatcherDrain(): Promise<SyncPreparation> {
 		if (
 			this.indexManager.uploadStore
 				?.getPendingUploads()
 				.some(isOrdinaryFileUpload)
 		) {
-			await this.coordinator.run("maintenance", () =>
-				this.yandexClient.recoverPendingUploads(true),
+			const lifetime = this.createReadLifetimeGuard();
+			const current = () => {
+				lifetime();
+				if (this.isPaused) {
+					throw new UploadPendingError();
+				}
+			};
+			return this.coordinator.run(
+				"maintenance",
+				async (): Promise<SyncPreparation> => {
+					current();
+					const review =
+						await this.yandexClient.inspectPendingUploads(
+							current,
+							true,
+						);
+					current();
+					if (review.unresolved) {
+						if (!review.canReceiveNew) {
+							throw new UploadPendingError();
+						}
+						return "receive-only";
+					}
+				},
 			);
 		}
-	}
-
-	/** Run an explicit receipt check without triggering a full sync or a Force retry. */
-	checkPendingUploads(): Promise<UploadReview> {
-		const lifetime = this.createReadLifetimeGuard();
-		const current = () => {
-			lifetime();
-			if (this.isPaused) {
-				throw new UploadPendingError();
-			}
-		};
-		return this.coordinator.run("maintenance", async () => {
-			current();
-			const report =
-				await this.yandexClient.inspectPendingUploads(current);
-			current();
-			if (report.canReceiveNew) {
-				report.canReceiveNew = false;
-				if (
-					this.pendingWatcherPaths &&
-					this.indexSaveCallback &&
-					!this.getHighestPriorityExternalBlock() &&
-					!this.forceReplacementPorts?.getRecovery?.()
-				) {
-					try {
-						await receiveIndependentFiles(
-							this.fullSyncDependencies(),
-							this.indexManager.uploadStore.getPendingUploads(),
-							this.pendingWatcherPaths,
-							current,
-							{ checkOnly: true },
-						);
-						report.canReceiveNew = true;
-					} catch {
-						current();
-					}
-				}
-			}
-			this.recordSessionOutcome(
-				this.getSyncLifecycleContext().sessionId,
-				true,
-			);
-			return report;
-		});
 	}
 
 	/**
@@ -1047,7 +1081,7 @@ export class SyncEngine {
 			adoptedEpoch: null,
 		};
 		const invocationPauseGeneration = this.pauseGeneration;
-		const run = async () => {
+		const run = async (preparation?: SyncPreparation) => {
 			let readSession: CanonicalReadSession | undefined = startupReads;
 			const assertCurrent = () => readSession?.assertCurrent();
 			const sessionId = this.coordinator.getActiveSession()?.id;
@@ -1109,6 +1143,7 @@ export class SyncEngine {
 						`Full reconciliation completed: uploaded ${result.uploaded}, downloaded ${result.downloaded}, deleted ${result.deleted}, conflicts ${result.conflicts}, errors ${result.errors.length}`,
 					startupReads,
 					assertCurrent,
+					preparation,
 				);
 				if (adoption.adoptionSnapshot && !result.success) {
 					fullSync.restoreAdoptionSnapshot(
@@ -1125,8 +1160,9 @@ export class SyncEngine {
 				this.indexManager.endEpochAdoption?.();
 			}
 		};
+		let result: SyncResult;
 		try {
-			return await this.runCoordinatedSession("full", options, run);
+			result = await this.runCoordinatedSession("full", options, run);
 		} catch (error) {
 			if (adoption.adoptionSnapshot) {
 				fullSync.restoreAdoptionSnapshot(
@@ -1137,13 +1173,34 @@ export class SyncEngine {
 					await this.indexSaveCallback();
 				}
 			}
-			const message =
-				error instanceof Error ? error.message : String(error);
-			logger.warn("Full reconciliation preparation failed", {
+			const failure = syncErrors.createSyncError(
 				error,
+				"",
+				"none",
+				"preparing-local",
+			);
+			logger.warn("Full reconciliation preparation failed", {
+				error: failure.failureCause,
 			});
-			return this.createErrorResult(message);
+			result = this.createEmptyResult(Date.now());
+			result.success = false;
+			result.endTime = Date.now();
+			result.errors.push(failure);
+			syncErrors.summarizeSyncFailure(result, "preparing-local");
 		}
+		// Both watcher preparation and the full session may check the same receipt.
+		if (
+			!forceReplacement &&
+			!this.isPaused &&
+			!this.isStopped() &&
+			!this.getHighestPriorityExternalBlock() &&
+			result.errors.length > 0 &&
+			result.errors.every((error) => error.failure?.receiptCheck) &&
+			this.yandexClient.canAwaitFileUploads()
+		) {
+			result.awaitingUpload = true;
+		}
+		return result;
 	}
 
 	/** Keep watcher work local until a new installation has received the cloud baseline. */
@@ -1590,7 +1647,7 @@ export class SyncEngine {
 	private async runCoordinatedSession(
 		kind: SyncSessionKind,
 		options: SyncRunOptions | undefined,
-		run: () => Promise<SyncResult>,
+		run: (preparation?: SyncPreparation) => Promise<SyncResult>,
 	): Promise<SyncResult> {
 		if (
 			options?.skipMaintenanceGuard &&
@@ -1599,6 +1656,8 @@ export class SyncEngine {
 			return await run();
 		}
 		let preparedSessionId: string | null = null;
+		let preparation: SyncPreparation = undefined;
+		let preparationLifetime: AbortController | undefined;
 		const unsubscribe = options?.onActivity
 			? this.onStateChange((state) => {
 					if (state.sessionId === preparedSessionId) {
@@ -1607,7 +1666,7 @@ export class SyncEngine {
 				})
 			: undefined;
 		try {
-			return await this.coordinator.run(kind, run, {
+			return await this.coordinator.run(kind, () => run(preparation), {
 				settle: (settlement, session) => {
 					if (settlement.status === "fulfilled") {
 						const result = settlement.value;
@@ -1628,13 +1687,17 @@ export class SyncEngine {
 						session.kind,
 						"preparing-local",
 					);
+					preparationLifetime = new AbortController();
 					const context: SyncLifecycleContext = {
+						preparationSignal: preparationLifetime.signal,
 						sessionId: session.id,
 						kind: session.kind,
 						startup: options?.startup,
 					};
 					for (const callback of this.syncPrepareCallbacks) {
-						await callback(context);
+						if ((await callback(context)) === "receive-only") {
+							preparation = "receive-only";
+						}
 					}
 				},
 			});
@@ -1644,10 +1707,14 @@ export class SyncEngine {
 				this.uiOwnerSessionId === preparedSessionId
 			) {
 				this.uiOwnerSessionId = null;
+				const failure = syncErrors.createSyncFailure(error, {
+					stage: "preparing-local",
+					action: "unknown",
+				}).summary;
 				this.updateState({
 					status: "error",
-					errorMessage:
-						error instanceof Error ? error.message : String(error),
+					failure,
+					errorMessage: syncErrors.formatOperationFailure(failure),
 					sessionId: undefined,
 					sessionKind: undefined,
 					phase: undefined,
@@ -1658,6 +1725,7 @@ export class SyncEngine {
 			}
 			throw error;
 		} finally {
+			preparationLifetime?.abort();
 			unsubscribe?.();
 		}
 	}
@@ -1748,6 +1816,7 @@ export class SyncEngine {
 		logMessage: (result: SyncResult) => string,
 		startupReads?: StartupReadSession,
 		assertCurrent?: () => void,
+		preparation?: SyncPreparation,
 	): Promise<SyncResult> {
 		if (
 			this.coordinator.getActiveKind() === "maintenance" &&
@@ -1775,11 +1844,34 @@ export class SyncEngine {
 		const transportBefore = this.yandexClient.getTransportMetrics?.();
 		this.isSyncing = true;
 		let resumeAttempted = false;
+		let receiving = false;
 
 		try {
-			await this.yandexClient.recoverPendingUploads?.(
-				lifecycleContext.kind === "full",
-			);
+			if (
+				lifecycleContext.kind === "full" &&
+				!options?.forceReplacement &&
+				this.indexManager.uploadStore?.hasPendingUploads()
+			) {
+				receiving = true;
+				await this.recoverFullUploads(
+					lifecycleContext,
+					result,
+					assertCurrent,
+				);
+				receiving = false;
+			} else {
+				await this.yandexClient.recoverPendingUploads?.(
+					lifecycleContext.kind === "full",
+				);
+			}
+			if (preparation === "receive-only") {
+				// The last receipt arrived after preparation. Drain the skipped events on a fresh full.
+				result.deferred = true;
+				result.retryAfterReceipt = true;
+				result.success = false;
+				result.endTime = Date.now();
+				return result;
+			}
 			await this.notifySyncPauseCallbacks(lifecycleContext);
 			logger.info(
 				"Sync reconciliation started",
@@ -1924,6 +2016,16 @@ export class SyncEngine {
 
 			return result;
 		} catch (e) {
+			if (
+				receiving &&
+				this.isPaused &&
+				e instanceof RemoteReadInterruptedError &&
+				!this.getHighestPriorityExternalBlock()
+			) {
+				result.success = false;
+				result.endTime = Date.now();
+				return result;
+			}
 			if (isConcurrentSyncChange(e)) {
 				result.success = false;
 				result.deferred = true;
@@ -1969,7 +2071,27 @@ export class SyncEngine {
 				),
 			);
 			result.endTime = Date.now();
-			syncErrors.summarizeSyncFailure(result, this.state.phase ?? "sync");
+			const storage = receiving
+				? this.externalBlocks.get("persistence")
+				: undefined;
+			const first = result.errors[0];
+			if (storage?.failure && first) {
+				first.failure = storage.failure;
+				first.code = storage.failure.code;
+				first.message = storage.failure.message;
+			}
+			syncErrors.summarizeSyncFailure(
+				result,
+				this.state.phase ?? "sync",
+				(options?.receivedBeforeRefresh ?? 0) +
+					(receiving ? result.downloaded : 0),
+			);
+			if (storage && result.failure?.receivedFiles) {
+				storage.failure = result.failure;
+				storage.reason = syncErrors.formatOperationFailure(
+					result.failure,
+				);
+			}
 
 			this.updateState({
 				status: "error",

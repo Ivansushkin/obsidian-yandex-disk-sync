@@ -113,6 +113,7 @@ export interface SyncIndicatorContext {
 	syncUnavailable: boolean;
 	hasAuthorization: boolean;
 	manualSyncRequired?: boolean;
+	receiptScheduled?: boolean;
 	operationError?: string;
 	mobileRecovery?: MobileRecoveryPresentation;
 }
@@ -143,6 +144,10 @@ export function getSyncPresentation(
 	let text: string;
 	let detail = "";
 	let progress = "";
+	const receipt =
+		context.receiptScheduled !== undefined && sync.failure?.receiptCheck
+			? sync.failure
+			: undefined;
 
 	if (force?.active) {
 		state = { ...sync, status: "syncing" };
@@ -190,6 +195,34 @@ export function getSyncPresentation(
 	) {
 		state = { ...sync, status: "idle", lastOutcome: undefined };
 		text = t("status.manual_sync_required");
+	} else if (
+		sync.status === "error" &&
+		receipt &&
+		!context.operationError &&
+		!context.paused
+	) {
+		state = {
+			...sync,
+			status: "idle",
+			lastOutcome: "deferred",
+			errorMessage: undefined,
+		};
+		text = t("status.pending_changes");
+		const reason =
+			receipt.category === "unavailable"
+				? "uploads.unavailable"
+				: receipt.code === "canonical-concurrent"
+					? "uploads.concurrent"
+					: "uploads.processing";
+		detail = [
+			receipt.receivedFiles
+				? t("uploads.received", { count: receipt.receivedFiles })
+				: "",
+			t(reason),
+			context.receiptScheduled ? t("uploads.automatic") : "",
+		]
+			.filter(Boolean)
+			.join(" ");
 	} else if (sync.status === "idle" && sync.lastOutcome === "deferred") {
 		text = t("status.pending_changes");
 		detail = sync.lastSyncTime
@@ -240,6 +273,7 @@ export function getSyncPresentation(
 		);
 		if (
 			!context.operationError &&
+			!receipt &&
 			!context.paused &&
 			!force?.active &&
 			!foreground &&

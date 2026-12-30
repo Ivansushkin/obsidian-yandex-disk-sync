@@ -151,6 +151,7 @@ test("Force owns busy state from first click through archive and durable complet
 
 test("Force admission and completion honor cancellation, archive and durable success", async (context) => {
 	for (const direction of ["from_local", "from_remote"] as const) {
+		let confirmedId: string | undefined;
 		for (const [name, overrides, outcome] of [
 			["cancel", { confirm: async () => "cancel" }, "cancelled"],
 			["blocked", { preflight: async () => null }, "blocked"],
@@ -173,7 +174,13 @@ test("Force admission and completion honor cancellation, archive and durable suc
 			],
 			[
 				"partial",
-				{ run: async () => result({ success: false, deferred: true }) },
+				{
+					run: async (_direction, options) => {
+						confirmedId =
+							options.forceReplacement?.plan.recovery.id;
+						return result({ success: false, deferred: true });
+					},
+				},
 				"recovery-pending",
 			],
 			[
@@ -188,6 +195,13 @@ test("Force admission and completion honor cancellation, archive and durable suc
 		][]) {
 			const h = harness(context, overrides);
 			await h.controller.run(direction);
+			if (name === "partial") {
+				assert.ok(confirmedId);
+				assert.equal(
+					h.controller.getState()?.replacementId,
+					confirmedId,
+				);
+			}
 			assert.equal(h.controller.isBusy(), false, name);
 			assert.equal(h.controller.getState()?.outcome, outcome, name);
 			if (outcome !== "success") {
@@ -258,6 +272,9 @@ test("Force retains the failing boundary and committed outcome without starting 
 			state.outcome,
 			boundary === "persist" ? "cleanup-pending" : "failed",
 		);
+		if (boundary === "preflight") {
+			assert.equal(state.replacementId, undefined);
+		}
 		assert.equal(state.failure?.message, cause.message);
 		assert.equal(state.failure?.stage, stage);
 		if (boundary === "captureProtectedSnapshot") {

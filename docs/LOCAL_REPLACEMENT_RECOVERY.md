@@ -75,13 +75,41 @@ The FIFO still owns publication. A failed save restores pending evidence.
 | Uncertain service or replacement write                             | Keep blocked until proven, possibly indefinitely. Only the single final [Force canonical PUT](FORCE_SYNC.md) allows a strictly later ordinary revision in the same verified epoch as evidence.                                                          |
 | Abandoned exclusive [archive](BACKUP.md)                           | A standalone entry for a unique generated backup name can retire in the same device and root without an active replacement. It cannot authorize a purge.                                                                                                |
 
-**Check again** reads Disk under the coordinator and may save later matching
-receipts while earlier ordinary puts remain unresolved. It never advances
-the FIFO. [Receive new files](../src/sync/workflows/pending-receive.ts)
+Manual and automatic full sync check pending uploads under the coordinator.
+They may save later matching receipts while earlier ordinary PUTs remain
+unresolved. In that case the same session attempts an
+[independent receive](../src/sync/workflows/pending-receive.ts). It
 requires owned ordinary puts, an established baseline, matching root, epoch
 and codec, and no active replacement. Skip history, pending paths, collisions
 and watcher overlaps. Save each creation's baseline without acknowledging
-the revision or retrying the pending write.
+the revision or retrying the pending write. The session reports the download
+count and remains unsuccessful until all uploads are resolved. It never
+settles the watcher queue or advances the FIFO on a partial receive.
+
+If a pending receipt prevents the watcher from draining renames or deletes,
+preparation limits that full to independent receives. Recheck the journal
+under the full session. If the last receipt arrived in between, defer and
+prepare again before merging. Never acknowledge the skipped events.
+During resume, the command itself owns this one follow-up so that a timer
+cannot race a restored pause. A failed follow-up keeps the usual safeguards.
+Receipt checks and file selection share a read-only canonical session within
+one pass. Reuse requires a fresh unlocked root listing and a matching stable
+hash. Close the session on every exit. Revoking the selection, configuration
+folder, device, encryption context or connection interrupts the receive.
+Publishing indicator or logging preferences keeps the same scope. Count a
+file only after persisting its verified baseline. If the user pauses during
+an admitted create, finish that check and save under the same session and
+scope. Start no further writes while paused.
+
+An accepted ordinary file can keep the configured timer running across
+startup and resume. Every failure must describe pending confirmation,
+an interrupted receipt read, a single writer holding the index or a changed
+snapshot in the same epoch. A lost PUT response alone, an absent index
+without a writer, multiple locks or a failed save cannot grant this permission.
+Only a successful full sync can start the watcher. Without a periodic
+interval, the next manual full sync performs the check.
+If access expires mid-receive, include files saved before renewal in the
+outcome of that action. A rejected renewal keeps the partial count visible.
 
 Older validated `providerOperationId` values are accepted but never queried or
 written. Offline classification uses `node scripts/probe-transfer-conditions.mjs --dry-run`.

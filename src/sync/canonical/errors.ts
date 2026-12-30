@@ -93,6 +93,9 @@ export class RemoteIndexConcurrentModificationError extends RemoteIndexTransacti
 	}
 }
 
+/** A read-only receipt check observed a single writer or a newer snapshot. */
+export class CanonicalReadConflictError extends RemoteIndexConcurrentModificationError {}
+
 export class ForceBackupStaleError extends Error {
 	constructor(message: string) {
 		super(message);

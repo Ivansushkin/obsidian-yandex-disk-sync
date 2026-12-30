@@ -120,6 +120,19 @@ Manual, startup and scheduled full resume before ordinary merge. Realtime waits.
 Resume with the same operation and epoch, without another archive or completed
 purge. Verify the saved digest, codec, root, selection and authority again.
 
+Choosing a direction prepares a **new** replacement. The result dialog can
+show recovery guidance only for the matching confirmed operation ID. The
+Force section shows the current checkpoint. Outstanding uploads block both
+restoring filters and retiring a task. A changed root or configuration folder
+blocks these actions as well. A committed result awaiting finalization must
+never suggest restarting the purge.
+
+Renewing the same OAuth grant during a confirmed check for a completed
+successor keeps that decision valid for the same task and settings view.
+Recheck task identity, connection, selection and codec after renewal and
+before retiring the old task. Closing the view or editing filters cancels
+the check. Retirement never starts a new replacement.
+
 | Restart observation                                                          | Permitted action                                                                                                                                                                     |
 | ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Old scoped operation, unconfirmed `prepared` state or newly protected action | Require a new confirmed plan. Never widen old actions. Without safety evidence, only local completion of a proven publication is possible. Restore a changed selection or reconfirm. |

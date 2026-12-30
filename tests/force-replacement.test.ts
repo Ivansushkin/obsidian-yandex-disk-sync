@@ -1258,7 +1258,12 @@ for (const encrypted of [false, true]) {
 			const waiting = run.restartForFull();
 			run.observeWrites();
 			assert.equal(
-				(await waiting.engine.checkPendingUploads()).unresolved,
+				(
+					await waiting.client.inspectPendingUploads(
+						waiting.engine.createReadLifetimeGuard(),
+						false,
+					)
+				).unresolved,
 				1,
 			);
 			assert.deepEqual(run.writes, []);
@@ -1273,8 +1278,12 @@ for (const encrypted of [false, true]) {
 		const restarted = run.restartForFull();
 		run.observeWrites();
 		if (boundary === "dispatch" && encrypted) {
-			const review = await restarted.engine.checkPendingUploads();
-			assert.equal(review.confirmed, 1);
+			const review = await restarted.client.inspectPendingUploads(
+				restarted.engine.createReadLifetimeGuard(),
+				false,
+			);
+			assert.equal(review.unresolved, 0);
+			assert.equal(restarted.lastSaved().pendingUploads, undefined);
 			assert.ok(run.lastWrite().checkpoint);
 			assert.deepEqual(run.writes, []);
 		}

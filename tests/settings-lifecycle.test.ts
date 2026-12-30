@@ -1,10 +1,22 @@
 import assert from "node:assert/strict";
-import { getActiveLanguage, setLanguagePreference } from "../src/i18n";
+import {
+	getActiveLanguage,
+	setLanguagePreference,
+	t as translate,
+} from "../src/i18n";
+import { getSyncPresentation } from "../src/ui/sync-status-presentation";
+import { mobileRecoveryOutcome } from "../src/sync/mobile-recovery";
 import type { UserSettingsPatch } from "../src/settings-workflow";
 import type { PluginData } from "../src/plugin-persistence";
 import test, { type TestContext } from "node:test";
 import { persistenceHarness } from "./helpers/lifecycle-fixtures";
-import { UploadRefused, MemoryDisk, bytes, device } from "./helpers/sync-flow";
+import {
+	UploadRefused,
+	MemoryDisk,
+	bytes,
+	device,
+	delayUpload,
+} from "./helpers/sync-flow";
 import { deferred } from "./helpers/deferred";
 import { afterTest } from "./helpers/test-context";
 import { encryptionFlow, startupFlow } from "./helpers/encryption-flow";
@@ -16,6 +28,7 @@ import {
 } from "../src/sync/workflows/force-replacement";
 import { UploadJournal } from "../src/sync/local/pending-uploads";
 import { computeSha256 } from "../src/utils/hash-utils";
+import { NetworkRequestError, YandexApiError } from "../src/errors";
 import { settingsHost } from "./helpers/settings-host";
 
 test("host disposal prevents a late full from restarting automation", async (t) => {
@@ -604,6 +617,33 @@ test("hidden rules wait for a local decision and remain inactive across a declin
 	assert.equal(restored.plugin.settings.hiddenPatternMode, "legacy");
 });
 
+function installActivityRecovery(
+	t: TestContext,
+	plugin: Awaited<ReturnType<typeof settingsHost>>["plugin"],
+) {
+	const doc = Object.assign(new EventTarget(), {
+		visibilityState: "visible",
+		defaultView: new EventTarget(),
+	});
+	Object.assign(plugin.app.workspace, {
+		containerEl: { ownerDocument: doc },
+	});
+	const cleanup: (() => void)[] = [];
+	Object.assign(plugin, {
+		register: (fn: () => void) => cleanup.push(fn),
+		registerDomEvent: (
+			target: EventTarget,
+			event: string,
+			listener: EventListener,
+		) => {
+			target.addEventListener(event, listener);
+			cleanup.push(() => target.removeEventListener(event, listener));
+		},
+	});
+	plugin["initializeMobileRecovery"]();
+	afterTest(t, () => cleanup.forEach((fn) => fn()));
+}
+
 test("switching hidden sync publishes both filters before a single automatic pass", async (t) => {
 	const { plugin, a, disk, update, persistence } = await settingsHost(t);
 	const full = a.engine.fullSync.bind(a.engine);
@@ -640,6 +680,21 @@ test("switching hidden sync publishes both filters before a single automatic pas
 	assert.deepEqual(observed, [true, false]);
 	assert.deepEqual(disk.files.get("vault/.other/file"), bytes("initial"));
 	assert.deepEqual(disk.files.get("vault/.profile/keep"), bytes("second"));
+	assert.equal(disk.files.has("vault/.profile/skip"), false);
+	installActivityRecovery(t, plugin);
+	await update({ syncInterval: 0, enableRealtimeSync: false });
+	await update({
+		syncPatterns: ["**", ".profile"],
+		excludePatterns: [".profile"],
+		syncHiddenFiles: true,
+	});
+	assert.deepEqual(observed, [true, false]);
+	assert.deepEqual(persistence.current?.settings.excludePatterns, [
+		".profile",
+	]);
+	assert.equal(persistence.current?.settings.syncHiddenFiles, true);
+	assert.equal((await plugin.runFullSync())?.success, true);
+	assert.deepEqual(observed, [true, false, true]);
 	assert.equal(disk.files.has("vault/.profile/skip"), false);
 });
 
@@ -691,18 +746,25 @@ test("realtime settings retain queued events across disable and restart without 
 	await restarted.assertSettled({ "note.md": "offline edit" });
 });
 
-test("scheduler reconfiguration disables zero intervals and ignores retired timer callbacks", async (t) => {
-	const { scheduler, a, update } = await settingsHost(t);
+function captureIntervals(
+	t: TestContext,
+	scheduler: Awaited<ReturnType<typeof settingsHost>>["scheduler"],
+) {
 	const originalSet = globalThis.setInterval;
 	const originalClear = globalThis.clearInterval;
 	const callbacks: (() => void)[] = [];
 	const active = new Set<number>();
-	afterTest(t, () => {
+	const restore = () => {
 		scheduler.stop();
 		Object.assign(globalThis, {
 			setInterval: originalSet,
 			clearInterval: originalClear,
 		});
+	};
+	afterTest(t, () => {
+		if (globalThis.setInterval === installed) {
+			restore();
+		}
 	});
 	scheduler.stop();
 	Object.assign(globalThis, {
@@ -715,6 +777,20 @@ test("scheduler reconfiguration disables zero intervals and ignores retired time
 			active.delete(id);
 		},
 	});
+	const installed = globalThis.setInterval;
+	const tick = async (
+		plugin: Awaited<ReturnType<typeof settingsHost>>["plugin"],
+	) => {
+		callbacks.at(-1)!();
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		await plugin["activeFullPromise"];
+	};
+	return { active, callbacks, restore, tick };
+}
+
+test("scheduler reconfiguration disables zero intervals and ignores retired timer callbacks", async (t) => {
+	const { scheduler, a, update } = await settingsHost(t);
+	const { active, callbacks } = captureIntervals(t, scheduler);
 	scheduler.start();
 	await update({ syncInterval: 0 });
 	assert.equal(active.size, 0);
@@ -1117,12 +1193,9 @@ for (const unknown of [false, true]) {
 			await plugin.restorePendingForceSelection(id, () => true);
 			await assert.rejects(update({ syncHiddenFiles: true }));
 			assert.equal(plugin.settings.syncHiddenFiles, false);
-			await plugin.reviewPendingUploads(false);
-			assert.equal(
-				plugin.getRecoveryStatus()?.uploadCount,
-				uploads.length,
-			);
-			assert.equal(plugin.getRecoveryStatus()?.canReceiveNew, false);
+			// A normal sync checks the receipt without resuming an unsafe replacement.
+			assert.equal((await plugin.runFullSync())?.success, false);
+			assert.equal(plugin.getRecoveryStatus()?.restoreId, null);
 			assert.equal(plugin.getRecoveryStatus()?.id, null);
 			assert.equal(plugin["forceRecovery"]?.id, id);
 		}
@@ -1161,6 +1234,12 @@ test("restoring Force expands includes only after all conflicting work settles",
 		const state = plugin["forceRecovery"];
 		assert.ok(state);
 		assert.equal(plugin.getRecoveryStatus()?.restoreId, state.id);
+		plugin["forceRecovery"] = { ...state, phase: "prepared" };
+		assert.equal(plugin.getRecoveryStatus()?.restoreId, null);
+		assert.equal(plugin.getRecoveryStatus()?.id, null);
+		plugin["forceRecovery"] = { ...state, remotePath: "different" };
+		assert.equal(plugin.getRecoveryStatus()?.restoreId, null);
+		plugin["forceRecovery"] = state;
 		const restore = () =>
 			plugin.restorePendingForceSelection(state.id, () => true);
 		const wait = a.watcher.waitForPendingPersistence.bind(a.watcher);
@@ -1292,5 +1371,636 @@ test("a pending conflict allows widening the include list", async (t) => {
 			await b.stop();
 			await dispose();
 		}
+	}
+});
+
+/** Start two devices with one accepted PUT, before startup has enabled automation. */
+async function waitingDevices(
+	t: TestContext,
+	encrypted = false,
+	hidden = false,
+) {
+	const host = await settingsHost(t, encrypted);
+	const { plugin, a, disk, update, flow } = host;
+	plugin["stopRegularSync"]();
+	a.index.getLocalIndex().remoteScope = {
+		remotePath: "vault",
+		rootResourceId: disk.identity + ":vault",
+	};
+	await update({
+		syncInterval: 5,
+		maxConcurrency: 1,
+		debounceDelay: 60000,
+		syncHiddenFiles: hidden,
+	});
+	const b = device(disk, "peer", flow.context.getService());
+	afterTest(t, () => b.stop());
+	b.settings.syncHiddenFiles = hidden;
+	await b.full();
+	const held = delayUpload(
+		disk,
+		await a.client.getPhysicalPath("vault/note.md"),
+	);
+	a.vault.put("note.md", bytes("waiting"));
+	assert.equal((await a.engine.fullSync()).awaitingUpload, true);
+	return { ...host, b, held };
+}
+
+test("pause inside an admitted create preserves only the verified baseline across restart", async (t) => {
+	for (const encrypted of [false, true]) {
+		for (const [hidden, restart] of [
+			[true, true],
+			[false, true],
+			[false, false],
+		] as const) {
+			const { plugin, a, b, disk, held, flow, dispose } =
+				await waitingDevices(t, encrypted, hidden);
+			const prefix = hidden ? ".aux/" : "";
+			const paths = [prefix + "a.md", prefix + "b.md"];
+			for (const path of paths) {
+				b.vault.put(path, bytes("first"));
+			}
+			await b.full();
+			let received = "";
+			const pause = async (path: string) => {
+				if (paths.includes(path)) {
+					received = path;
+					await plugin["toggleSync"]();
+				}
+			};
+			const create = a.vault.createBinary.bind(a.vault);
+			const copy = a.vault.adapter.copy;
+			a.vault.createBinary = async (path, content) => {
+				const file = await create(path, content);
+				await pause(path);
+				return file;
+			};
+			a.vault.adapter.copy = async (from, to) => {
+				await copy(from, to);
+				await pause(to);
+			};
+			const result = await plugin.runFullSync(undefined, false);
+			a.vault.createBinary = create;
+			a.vault.adapter.copy = copy;
+			assert.ok(received);
+			assert.equal(a.engine.isSyncPaused(), true);
+			assert.equal(result?.success, false);
+			assert.equal(result?.downloaded, 1);
+			assert.equal(
+				getSyncPresentation(plugin["getSyncIndicatorContext"]())
+					.hasError,
+				false,
+			);
+			const snap = restart ? a.crash() : a.lastSaved();
+			assert.equal(
+				snap.localState.files[received]?.sha256,
+				await computeSha256(bytes("first")),
+			);
+			assert.equal(
+				paths.filter((path) => a.vault.files.has(path)).length,
+				1,
+			);
+			b.vault.put(received, bytes("next"));
+			await b.full();
+			await held.apply();
+			if (restart) {
+				const next = device(
+					disk,
+					"settings-device",
+					flow.context.getService(),
+					a.vault,
+					snap,
+				);
+				afterTest(t, () => next.stop());
+				Object.assign(next.settings, plugin.settings);
+				assert.equal((await next.full()).conflicts, 0);
+				next.assertLocal(received, "next");
+			} else {
+				await plugin["toggleSync"]();
+				assert.equal(a.engine.isSyncPaused(), false);
+				a.assertLocal(received, "next");
+				assert.equal(a.vault.files.size, 3);
+			}
+			assert.equal(held.puts, 1);
+			await dispose();
+		}
+	}
+});
+
+test("presentation changes during independent receive preserve the downloaded baseline", async (t) => {
+	for (const encrypted of [false, true]) {
+		const { plugin, a, disk, update, flow } = await settingsHost(
+			t,
+			encrypted,
+		);
+		a.watcher.stop();
+		a.index.getLocalIndex().remoteScope = {
+			remotePath: "vault",
+			rootResourceId: disk.identity + ":vault",
+		};
+		const codec = flow.context.getService();
+		const b = device(disk, "peer", codec);
+		afterTest(t, () => b.stop());
+		await b.full();
+		const held = delayUpload(
+			disk,
+			await a.client.getPhysicalPath("vault/note.md"),
+		);
+		a.vault.put("note.md", bytes("waiting"));
+		assert.equal(
+			(await a.engine.fullSync()).failure?.code,
+			"upload-pending",
+		);
+		const keys = [
+			"showSyncIndicator",
+			"enableDebugLogging",
+			"logToFile",
+		] as const;
+		for (const key of keys) {
+			b.vault.put(key + ".md", bytes("peer"));
+		}
+		await b.full();
+		const create = a.vault.createBinary.bind(a.vault);
+		a.vault.createBinary = async (path, content) => {
+			const key = keys.find((k) => path === k + ".md");
+			assert.ok(key);
+			await update({ [key]: !plugin.settings[key] });
+			return create(path, content);
+		};
+		const result = await a.engine.fullSync();
+		assert.equal(result.downloaded, keys.length);
+		assert.equal(result.failure?.code, "upload-pending");
+		const snap = a.crash();
+		for (const key of keys) {
+			assert.equal(
+				snap.localState.files[key + ".md"]?.sha256,
+				await computeSha256(bytes("peer")),
+			);
+			b.vault.put(key + ".md", bytes("next"));
+		}
+		await b.full();
+		await held.apply();
+		a.vault.createBinary = create;
+		const next = device(disk, "settings-device", codec, a.vault, snap);
+		afterTest(t, () => next.stop());
+		Object.assign(next.settings, plugin.settings);
+		assert.equal((await next.full()).conflicts, 0);
+		for (const key of keys) {
+			next.assertLocal(key + ".md", "next");
+		}
+		assert.equal(held.puts, 1);
+		const name = keys[0] + ".md";
+		next.vault.put(name, bytes("local-change"));
+		b.vault.put(name, bytes("remote-change"));
+		await b.full();
+		assert.equal((await next.full()).conflicts, 1);
+		const copies = Array.from(next.vault.files.keys()).filter((path) =>
+			path.includes("_conflict_"),
+		);
+		assert.equal(copies.length, 1);
+		assert.deepEqual(
+			new Set([
+				next.vault.files.get(name),
+				next.vault.files.get(copies[0]!),
+			]),
+			new Set([bytes("local-change"), bytes("remote-change")]),
+		);
+	}
+});
+
+test("independent receive preserves the first baseline and respects late changes with realtime off", async (t) => {
+	for (const interrupted of [
+		"folder-delete",
+		"network",
+		"filters",
+		"mismatch",
+		"401",
+		"403",
+		"persistence",
+	]) {
+		const { plugin, a, disk, update, persistence } = await settingsHost(t);
+		await update({ enableRealtimeSync: false });
+		a.index.getLocalIndex().remoteScope = {
+			remotePath: "vault",
+			rootResourceId: disk.identity + ":vault",
+		};
+		const b = device(disk, "other", null);
+		afterTest(t, () => b.stop());
+		await b.full();
+		const held = delayUpload(disk, "vault/note.md");
+		a.vault.put("note.md", bytes("waiting"));
+		assert.equal((await a.engine.fullSync()).awaitingUpload, true);
+		for (const dir of ["a", "b"]) {
+			await a.vault.createFolder(dir);
+			b.vault.put(dir + "/new.md", bytes("new"));
+		}
+		await b.full();
+		const paths: string[] = [];
+		const read = a.client.downloadStableLogicalFile.bind(a.client);
+		a.client.downloadStableLogicalFile = async (...args) => {
+			const snapshot = await read(...args);
+			const path = args[0].slice("vault/".length);
+			if (path.endsWith("/new.md")) {
+				paths.push(path);
+				if (paths.length === 2) {
+					await update({
+						showSyncIndicator: !plugin.settings.showSyncIndicator,
+					});
+					if (interrupted === "folder-delete") {
+						a.vault.remove(path.split("/")[0]!);
+					} else if (interrupted === "network") {
+						throw new NetworkRequestError(
+							new Error("network unavailable"),
+						);
+					} else if (interrupted === "mismatch") {
+						return null;
+					} else if (interrupted === "401" || interrupted === "403") {
+						throw new YandexApiError("denied", Number(interrupted));
+					} else if (interrupted === "persistence") {
+						plugin.saveData = async () => {
+							throw new Error("synthetic disk unavailable");
+						};
+					} else {
+						a.engine.updateSettings({
+							...plugin.settings,
+							excludePatterns: [path],
+						});
+						a.engine.updateSettings(plugin.settings);
+					}
+				}
+			}
+			return snapshot;
+		};
+		if (interrupted === "persistence") {
+			a.engine.setIndexSaveCallback((observation) =>
+				persistence.persist(undefined, observation),
+			);
+		}
+		const result = await plugin.runFullSync(undefined, false);
+		assert.equal(paths.length, 2);
+		assert.ok(result, interrupted);
+		assert.equal(result.downloaded, 1, interrupted);
+		assert.equal(result.success, false);
+		assert.equal(result.awaitingUpload, undefined);
+		assert.equal(a.watcher["isEnabled"], false);
+		assert.equal(held.puts, 1);
+		a.assertLocal(paths[0]!, "new");
+		a.assertLocal(
+			paths[1]!,
+			interrupted === "persistence" ? "new" : undefined,
+		);
+		if (interrupted === "folder-delete") {
+			assert.equal(a.vault.entries.has(paths[1]!.split("/")[0]!), false);
+		}
+		if (interrupted === "network") {
+			assert.equal(result.failure?.category, "unavailable");
+			assert.equal(result.failure?.receivedFiles, 1);
+			assert.equal(result.failure?.outcome, "partial");
+		}
+		if (interrupted === "persistence") {
+			assert.equal(result.failure?.code, "local-persistence");
+			assert.equal(result.failure?.receivedFiles, 1);
+			assert.equal(a.engine.getState().failure?.receivedFiles, 1);
+			assert.equal(persistence.failed, true);
+			assert.ok(persistence.current?.localState?.files?.[paths[0]!]);
+			assert.equal(
+				persistence.current?.localState?.files?.[paths[1]!],
+				undefined,
+			);
+			continue;
+		}
+		if (interrupted === "mismatch") {
+			assert.equal(result.failure?.code, "remote-file-changed");
+			assert.equal(result.failure?.path, paths[1]);
+			assert.equal(result.failure?.receivedFiles, 1);
+			const initial = translate("failure.reason.remote-file-changed");
+			const before = getActiveLanguage();
+			try {
+				setLanguagePreference(before === "ru" ? "en" : "ru");
+				const message = getSyncPresentation(
+					plugin["getSyncIndicatorContext"](),
+				).detail;
+				assert.ok(
+					message.includes(
+						translate("failure.reason.remote-file-changed"),
+					),
+				);
+				assert.ok(!message.includes(initial));
+			} finally {
+				setLanguagePreference(before);
+			}
+		}
+		if (interrupted === "401" || interrupted === "403") {
+			const view = getSyncPresentation(
+				plugin["getSyncIndicatorContext"](),
+			);
+			assert.ok(view.hasError);
+			assert.ok(
+				view.detail.includes(
+					translate("uploads.received", { count: 1 }),
+				),
+			);
+			assert.ok(view.detail.includes(translate("notice.token_invalid")));
+		}
+		const saved = a.lastSaved();
+		assert.equal(
+			saved.localState.files[paths[0]!]?.sha256,
+			await computeSha256(bytes("new")),
+		);
+		assert.equal(saved.localState.files[paths[1]!], undefined);
+		assert.equal(saved.pendingUploads?.length, 1);
+	}
+});
+
+test("scheduled receipt checks survive a peer publication or lock without writing a stale file", async (t) => {
+	for (const change of ["publish", "lock", "missing", "ambiguous"] as const) {
+		const { plugin, a, b, disk, held, scheduler, dispose } =
+			await waitingDevices(t);
+		installActivityRecovery(t, plugin);
+		const { active, tick, restore } = captureIntervals(t, scheduler);
+		await plugin["onLayoutReady"]();
+		assert.equal(active.size, 1);
+		b.vault.put("peer.md", bytes("new"));
+		await b.full();
+		const index = "vault/.obsidian-sync-index.json";
+		const lock = "vault/.obsidian-sync-index.lock.peer.1";
+		const raw = disk.files.get(index)!;
+		const read = a.client.downloadStableLogicalFile.bind(a.client);
+		let changed = false;
+		a.client.downloadStableLogicalFile = async (...args) => {
+			const file = await read(...args);
+			if (!changed && args[0] === "vault/peer.md") {
+				changed = true;
+				if (change === "publish") {
+					b.vault.put("later.md", bytes("later"));
+					await b.full();
+				} else {
+					disk.files.delete(index);
+					if (change !== "missing") {
+						disk.files.set(lock, raw);
+					}
+					if (change === "ambiguous") {
+						disk.files.set(
+							"vault/.obsidian-sync-index.lock.second.2",
+							raw,
+						);
+					}
+				}
+			}
+			return file;
+		};
+		await tick(plugin);
+		assert.equal(changed, true);
+		assert.equal(a.vault.files.has("peer.md"), false);
+		assert.equal(a.watcher["isEnabled"], false);
+		const temporary = change === "publish" || change === "lock";
+		assert.equal(active.size, temporary ? 1 : 0, change);
+		const status = getSyncPresentation(plugin["getSyncIndicatorContext"]());
+		assert.equal(status.hasError, !temporary, change);
+		assert.equal(
+			status.detail.includes(translate("uploads.automatic")),
+			temporary,
+			change,
+		);
+		if (change === "lock") {
+			assert.deepEqual(disk.files.get(lock), raw);
+			disk.files.set(index, raw);
+			disk.files.delete(lock);
+		}
+		if (temporary) {
+			await held.apply();
+			await tick(plugin);
+			a.assertLocal("peer.md", "new");
+			assert.equal(a.index.uploadStore.getPendingUploads().length, 0);
+			assert.equal(a.watcher["isEnabled"], true);
+		}
+		assert.equal(held.puts, 1);
+		await dispose();
+		restore();
+	}
+});
+
+test("one resume waits for the accepted upload and starts observation only after settlement", async (t) => {
+	for (const interval of [5, 0]) {
+		const { plugin, a, scheduler, held, update, dispose } =
+			await waitingDevices(t);
+		installActivityRecovery(t, plugin);
+		const { active, tick, restore } = captureIntervals(t, scheduler);
+		await plugin["onLayoutReady"]();
+		await plugin["toggleSync"]();
+		await update({ syncInterval: interval });
+		assert.equal(active.size, 0);
+		await Promise.all([plugin["toggleSync"](), plugin["toggleSync"]()]);
+		assert.equal(a.engine.isSyncPaused(), false);
+		assert.equal(active.size, interval ? 1 : 0);
+		assert.equal(a.watcher["isEnabled"], false);
+		assert.equal(plugin["automationReady"], false);
+		const view = getSyncPresentation(plugin["getSyncIndicatorContext"]());
+		assert.equal(
+			view.detail.includes(translate("uploads.automatic")),
+			interval > 0,
+		);
+		await held.apply();
+		await tick(plugin);
+		if (!interval) {
+			assert.equal(a.index.uploadStore.getPendingUploads().length, 1);
+			assert.equal((await plugin.runFullSync())?.success, true);
+		}
+		assert.equal(a.watcher["isEnabled"], true);
+		assert.equal(a.index.uploadStore.getPendingUploads().length, 0);
+		assert.equal(held.puts, 1);
+		await dispose();
+		restore();
+	}
+});
+
+test("a refusal while checking a new accepted PUT blocks automatic retries", async (t) => {
+	const { plugin, a, disk, scheduler } = await settingsHost(t);
+	plugin["stopRegularSync"]();
+	a.index.getLocalIndex().remoteScope = {
+		remotePath: "vault",
+		rootResourceId: disk.identity + ":vault",
+	};
+	const held = delayUpload(disk, "vault/note.md");
+	a.vault.put("note.md", bytes("waiting"));
+	a.client.confirmAcceptedUpload = async () => {
+		throw new YandexApiError("denied", 403);
+	};
+	const result = await plugin.runFullSync();
+	assert.equal(result?.failure?.code, "authentication");
+	assert.equal(result?.awaitingUpload, undefined);
+	assert.equal(held.puts, 1);
+	assert.equal(a.index.uploadStore.getPendingUploads().length, 1);
+	assert.equal(scheduler["isRunning"], false);
+});
+
+test("loss of connectivity during logical receipt verification keeps the startup schedule", async (t) => {
+	const { plugin, a, held, scheduler } = await waitingDevices(t);
+	installActivityRecovery(t, plugin);
+	const { active, tick } = captureIntervals(t, scheduler);
+	await held.apply();
+	const read = a.client.downloadStableLogicalFile.bind(a.client);
+	let interrupted = false;
+	a.client.downloadStableLogicalFile = async (...args) => {
+		if (args[0] === "vault/note.md") {
+			interrupted = true;
+			throw new NetworkRequestError(new Error("offline"));
+		}
+		return read(...args);
+	};
+	await plugin["onLayoutReady"]();
+	assert.equal(interrupted, true);
+	assert.equal(active.size, 1);
+	assert.equal(a.watcher["isEnabled"], false);
+	a.client.downloadStableLogicalFile = read;
+	await tick(plugin);
+	assert.equal(a.index.uploadStore.getPendingUploads().length, 0);
+	assert.equal(a.watcher["isEnabled"], true);
+	assert.equal(held.puts, 1);
+});
+
+test("startup with an accepted file PUT resumes on the configured tick", async (t) => {
+	for (const scenario of [
+		"rename",
+		"rename-resume",
+		"fresh",
+		"restart",
+		"fresh-offline",
+		"rename-offline",
+	] as const) {
+		const existing = scenario.startsWith("rename");
+		const { plugin, a, disk, scheduler, update, dispose } =
+			await settingsHost(t);
+		plugin["stopRegularSync"]();
+		a.index.getLocalIndex().remoteScope = {
+			remotePath: "vault",
+			rootResourceId: disk.identity + ":vault",
+		};
+		await update({
+			syncInterval: 5,
+			debounceDelay: 60000,
+			maxConcurrency: 1,
+		});
+		if (existing) {
+			a.vault.put("old.md", bytes("original"));
+			await a.full();
+		}
+		const held = delayUpload(disk, "vault/note.md");
+		a.vault.put("note.md", bytes("waiting"));
+		if (!existing) {
+			a.vault.put("z-later.md", bytes("second"));
+		}
+		if (scenario === "restart") {
+			assert.equal((await a.engine.fullSync()).awaitingUpload, true);
+		}
+		if (existing) {
+			assert.equal(
+				(await a.engine.fullSync()).failure?.code,
+				"upload-pending",
+			);
+			a.start();
+			a.vault.rename("old.md", "new.md");
+			await a.saved();
+			a.watcher.stop();
+		}
+		installActivityRecovery(t, plugin);
+		const { active, tick, restore } = captureIntervals(t, scheduler);
+		const confirmAtStartup = a.client.confirmAcceptedUpload.bind(a.client);
+		let offline = false;
+		if (scenario === "restart" || scenario.endsWith("-offline")) {
+			a.client.confirmAcceptedUpload = async () => {
+				offline = true;
+				throw new NetworkRequestError(new Error("offline"));
+			};
+		}
+		await plugin["onLayoutReady"]();
+		a.client.confirmAcceptedUpload = confirmAtStartup;
+		assert.equal(
+			offline,
+			scenario === "restart" || scenario.endsWith("-offline"),
+		);
+		assert.equal(held.puts, 1);
+		assert.equal(a.watcher["isEnabled"], false);
+		assert.equal(active.size, 1, scenario);
+		const status = () =>
+			getSyncPresentation(plugin["getSyncIndicatorContext"]());
+		assert.equal(status().hasError, false);
+		assert.ok(status().detail.includes(translate("uploads.automatic")));
+		if (scenario === "rename-resume") {
+			await plugin["toggleSync"]();
+			let prepared = false;
+			const off = a.engine.onSyncPrepare(async () => {
+				if (!prepared) {
+					prepared = true;
+					await held.apply();
+				}
+			});
+			await plugin["toggleSync"]();
+			off();
+			assert.equal(prepared, true);
+			assert.equal(a.engine.isSyncPaused(), false);
+			assert.equal(a.watcher.getDeferredEvents().length, 0);
+			assert.equal(a.watcher["isEnabled"], true);
+			assert.equal(active.size, 1);
+			assert.equal(plugin["epochRecoveryTimer"], null);
+			assert.equal(held.puts, 1);
+			assert.deepEqual(disk.files.get("vault/new.md"), bytes("original"));
+			await dispose();
+			restore();
+			continue;
+		}
+		if (existing) {
+			const confirm = a.client.confirmAcceptedUpload.bind(a.client);
+			let interrupted = false;
+			a.client.confirmAcceptedUpload = async () => {
+				interrupted = true;
+				throw new NetworkRequestError(new Error("offline"));
+			};
+			const waiting = await plugin.runFullSync(
+				{ trigger: "automatic" },
+				false,
+			);
+			assert.equal(waiting?.awaitingUpload, true);
+			assert.equal(mobileRecoveryOutcome(waiting), "blocked");
+			a.client.confirmAcceptedUpload = confirm;
+			assert.equal(interrupted, true);
+			assert.equal(active.size, 1);
+			assert.equal(a.watcher.getDeferredEvents().length, 1);
+		}
+		await tick(plugin);
+		assert.equal(a.index.uploadStore.getPendingUploads().length, 1);
+		assert.equal(a.watcher["isEnabled"], false);
+		await update({ syncInterval: 0 });
+		assert.equal(active.size, 0);
+		assert.ok(!status().detail.includes(translate("uploads.automatic")));
+		await held.apply();
+		await tick(plugin);
+		assert.equal(a.index.uploadStore.getPendingUploads().length, 1);
+		let reportedSchedule = false;
+		const unsubscribe = plugin.onSyncActivityChange(() => {
+			reportedSchedule = status().detail.includes(
+				translate("uploads.automatic"),
+			);
+		});
+		await update({ syncInterval: 2 });
+		unsubscribe();
+		assert.equal(reportedSchedule, true);
+		assert.equal(active.size, 1);
+		await tick(plugin);
+		assert.equal(a.index.uploadStore.getPendingUploads().length, 0);
+		assert.equal(a.watcher["isEnabled"], true);
+		assert.equal(held.puts, 1);
+		if (existing) {
+			assert.deepEqual(disk.files.get("vault/new.md"), bytes("original"));
+		} else {
+			assert.deepEqual(
+				disk.files.get("vault/z-later.md"),
+				bytes("second"),
+			);
+		}
+		assert.equal(active.size, 1);
+		await dispose();
+		assert.equal(active.size, 0);
+		restore();
 	}
 });

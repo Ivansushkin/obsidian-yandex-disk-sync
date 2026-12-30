@@ -213,6 +213,41 @@ test("full settles stale watcher work and FIFO puts with only required canonical
 	}
 });
 
+test("interrupted full preparation releases the watcher without settling local edits", async (t) => {
+	const make = managedDevices(t);
+	for (const interrupted of ["pause", "failure"]) {
+		const disk = new MemoryDisk();
+		const a = make(disk, "watcher", null);
+		await a.full();
+		a.start();
+		const off = a.engine.onSyncPrepare(() => {
+			if (interrupted === "pause") {
+				a.engine.pause();
+			} else {
+				throw new Error("preparation cancelled");
+			}
+		});
+		const result = await a.engine.fullSync();
+		off();
+		assert.equal(result.success, false);
+		a.engine.resume();
+		a.vault.put("pending.md", bytes("edited"));
+		for (
+			let n = 0;
+			n < 200 &&
+			(!disk.files.has("vault/pending.md") ||
+				a.engine.hasPendingWork() ||
+				a.watcher.getDeferredEvents().length > 0);
+			n++
+		) {
+			await new Promise((resolve) => setTimeout(resolve, 10));
+		}
+		await a.watcher.waitForPendingPersistence();
+		assert.deepEqual(disk.files.get("vault/pending.md"), bytes("edited"));
+		assert.deepEqual(a.watcher.getDeferredEvents(), []);
+	}
+});
+
 test("late Vault notifications preserve a downloaded successor and real edits", async (t) => {
 	const make = managedDevices(t);
 	const disk = new MemoryDisk();

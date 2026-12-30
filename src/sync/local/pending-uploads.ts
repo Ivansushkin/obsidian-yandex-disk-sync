@@ -1,6 +1,6 @@
 import type { YandexDiskClient } from "../../api/yandex-client";
 import { UploadPendingError } from "../../errors";
-import type { PendingUpload, UploadIntent } from "../../types";
+import type { FileMetadata, PendingUpload, UploadIntent } from "../../types";
 import { getRecordValue, setRecordValue } from "../../utils/record-utils";
 import {
 	isUniqueBackupPath,
@@ -8,7 +8,7 @@ import {
 	toLocalPath,
 } from "../../utils/path-utils";
 import { REMOTE_INDEX_FILENAME } from "../canonical/recovery";
-import type { IndexManager } from "../canonical/manager";
+import type { IndexManager, CanonicalReadSession } from "../canonical/manager";
 import type { ForceRecovery } from "../workflows/force-state";
 import { conflictCandidates } from "../reconciliation/conflicts";
 import { readRemoteStorageScope } from "./storage-scope";
@@ -27,7 +27,6 @@ export function isInterruptedFile(value: PendingUpload): boolean {
 }
 
 export interface UploadReview {
-	confirmed: number;
 	unresolved: number;
 	canReceiveNew: boolean;
 }
@@ -78,7 +77,12 @@ export class UploadJournal {
 	assertAvailable(path?: string): void {
 		for (const item of this.index.uploadStore.getPendingUploads()) {
 			if (!this.active.has(item.id) || path === item.path) {
-				throw new UploadPendingError();
+				// A later queued file may be blocked solely by a previous 202.
+				throw new UploadPendingError(
+					!this.active.has(item.id) &&
+						item.accepted === true &&
+						item.kind === "file",
+				);
 			}
 		}
 	}
@@ -218,10 +222,10 @@ export class UploadJournal {
 		remotePath: string,
 		assertCurrent: () => Promise<void>,
 		reconcile = false,
+		read?: CanonicalReadSession,
 	): Promise<UploadReview> {
 		const store = this.index.uploadStore;
 		const uploads = store.getPendingUploads();
-		let confirmed = 0;
 		const independent = uploads.every(
 			(value) => value.kind === "file" && value.mutation !== null,
 		);
@@ -254,48 +258,61 @@ export class UploadJournal {
 				value.operationId === value.id &&
 				value.path.startsWith(remotePath + "/") &&
 				isUniqueBackupPath(value.path.slice(remotePath.length + 1));
-			const matched =
-				!abandonedArchive &&
-				(await this.client.confirmAcceptedUpload(
-					value.path,
-					value.rawSha256,
-					guard,
-				));
-			// A lost request may never become visible. Drop only the transport
-			// intent. Full sync still has to reconcile the original mutation.
-			const interrupted =
-				abandonedArchive ||
-				(!matched &&
+			let receipt: FileMetadata | undefined;
+			try {
+				const matched =
+					!abandonedArchive &&
+					(await this.client.confirmAcceptedUpload(
+						value.path,
+						value.rawSha256,
+						guard,
+					));
+				// A lost request may never become visible. Drop only the transport
+				// intent. Full sync still has to reconcile the original mutation.
+				const interrupted =
+					abandonedArchive ||
+					(!matched &&
+						reconcile &&
+						!owner &&
+						(isInterruptedFile(value) ||
+							(await this.wasRetained(value, read))));
+				if (!matched && !interrupted) {
+					if (independent) {
+						continue;
+					}
+					if (
+						!owner ||
+						uploads.length !== 1 ||
+						value.kind !== "index" ||
+						value.mutation !== null ||
+						value.path !==
+							joinPath(remotePath, REMOTE_INDEX_FILENAME) ||
+						!(await this.confirmSuccessor?.(value))
+					) {
+						break;
+					}
+				}
+				receipt = matched
+					? await this.confirmMutation(value, read)
+					: undefined;
+				await guard();
+				if (
+					!matched &&
+					(owner !== this.checkpoint() ||
+						value.deviceId !== this.index.getLocalIndex().deviceId)
+				) {
+					throw new UploadPendingError();
+				}
+			} catch (error) {
+				if (
 					reconcile &&
 					!owner &&
-					(isInterruptedFile(value) ||
-						(await this.wasRetained(value))));
-			if (!matched && !interrupted) {
-				if (independent) {
-					continue;
-				}
-				if (
-					!owner ||
-					uploads.length !== 1 ||
-					value.kind !== "index" ||
-					value.mutation !== null ||
-					value.path !==
-						joinPath(remotePath, REMOTE_INDEX_FILENAME) ||
-					!(await this.confirmSuccessor?.(value))
+					value.accepted &&
+					value.kind === "file"
 				) {
-					break;
+					throw UploadPendingError.interruptedCheck(error) ?? error;
 				}
-			}
-			const receipt = matched
-				? await this.confirmMutation(value)
-				: undefined;
-			await guard();
-			if (
-				!matched &&
-				(owner !== this.checkpoint() ||
-					value.deviceId !== this.index.getLocalIndex().deviceId)
-			) {
-				throw new UploadPendingError();
+				throw error;
 			}
 			const files = this.index.getLocalIndex().files;
 			const previous = receipt && getRecordValue(files, receipt.path);
@@ -316,36 +333,62 @@ export class UploadJournal {
 				}
 				throw error;
 			}
-			if (!interrupted) {
-				confirmed++;
-			}
 		}
 		const remaining = store.getPendingUploads();
+		const canReceiveNew = independent && this.canReceiveNew(remaining);
+		return { unresolved: remaining.length, canReceiveNew };
+	}
+
+	/** Only explicit acceptances owned by this device can keep the startup timer alive. */
+	canAwaitFileUploads(): boolean {
+		const remaining = this.index.uploadStore.getPendingUploads();
+		return (
+			remaining.every((item) => item.accepted && item.kind === "file") &&
+			this.canReceiveNew(remaining)
+		);
+	}
+
+	private canReceiveNew(remaining: readonly PendingUpload[]): boolean {
 		const state = this.index.getLocalIndex();
-		const canReceiveNew =
+		return (
 			remaining.length > 0 &&
-			independent &&
 			!this.checkpoint() &&
 			!!state.observedEpoch &&
 			state.observedRevision > 0 &&
 			!state.replacementReceive &&
 			remaining.every(
 				(item) =>
+					item.deviceId === state.deviceId &&
 					state.remoteScope?.remotePath === item.remotePath &&
 					state.remoteScope.rootResourceId === item.rootResourceId &&
 					!!this.owningPut(item),
-			);
-		return { confirmed, unresolved: remaining.length, canReceiveNew };
+			)
+		);
+	}
+
+	/** A full pass owns its read session. Standalone recovery owns only this read. */
+	private async readCanonical(read?: CanonicalReadSession) {
+		if (read) {
+			return read();
+		}
+		const session = this.index.createCanonicalReadSession(undefined, true);
+		try {
+			return await session();
+		} finally {
+			session.close();
+		}
 	}
 
 	/** A peer may have already moved an accepted body into a verified conflict file. */
-	private async wasRetained(value: PendingUpload): Promise<boolean> {
+	private async wasRetained(
+		value: PendingUpload,
+		read?: CanonicalReadSession,
+	): Promise<boolean> {
 		const mutation = value.mutation;
 		if (!value.accepted || !mutation || !this.owningPut(value)) {
 			return false;
 		}
-		const read = this.index.createCanonicalReadSession(undefined, true);
-		const index = await read().finally(() => read.close());
+		const index = await this.readCanonical(read);
 		const current = index.files[mutation.path];
 		if (
 			!current ||
@@ -405,7 +448,10 @@ export class UploadJournal {
 	}
 
 	/** Preserve the uploaded version as a predecessor, never as the current local edit. */
-	private async confirmMutation(value: PendingUpload) {
+	private async confirmMutation(
+		value: PendingUpload,
+		read?: CanonicalReadSession,
+	) {
 		const mutation = value.mutation;
 		const put = this.owningPut(value);
 		if (!put || !mutation) {
@@ -431,8 +477,7 @@ export class UploadJournal {
 		) {
 			return;
 		}
-		const session = this.index.createCanonicalReadSession(undefined, true);
-		const canonical = await session().finally(() => session.close());
+		const canonical = await this.readCanonical(read);
 		const current = canonical.files[mutation.path];
 		if (
 			canonical.epoch !== value.epoch ||

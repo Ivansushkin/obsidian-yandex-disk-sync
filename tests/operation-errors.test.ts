@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
 	OperationFailure,
+	UploadPendingError,
 	YandexApiError,
 	NetworkRequestError,
 	RemoteReadTimeoutError,
@@ -60,6 +61,7 @@ test("domain safety outranks nested transport failures and diagnostics exclude p
 	const changed = new ForceSourceChangedError();
 	Object.assign(changed, { cause: provider });
 	const cases = [
+		[new UploadPendingError(true), "upload-pending"],
 		[changed, "force-source-changed"],
 		[
 			new OperationFailure(
@@ -90,6 +92,70 @@ test("domain safety outranks nested transport failures and diagnostics exclude p
 			{ retry: false, confirm: false },
 			code,
 		);
+		if (error instanceof UploadPendingError) {
+			assert.equal(failure.cause, error);
+			assert.equal(failure.summary.outcome, "write-unconfirmed");
+			assert.equal(failure.summary.requestState, "completed");
+			assert.equal(failure.summary.action, "put");
+			const before = structuredClone(failure.summary);
+			try {
+				for (const language of [
+					"en",
+					"ru",
+					"be",
+					"kk",
+					"uz",
+				] as const) {
+					setLanguagePreference(language);
+					const message = formatOperationFailure({
+						...before,
+						receivedFiles: 2,
+						outcome: "partial",
+					});
+					assert.ok(
+						message.includes(
+							translations[language][
+								"failure.reason.upload-pending"
+							]!,
+						),
+					);
+					assert.ok(message.includes("2"));
+					const mismatch = {
+						...before,
+						code: "remote-file-changed",
+						message: "remote-file-changed",
+					};
+					const translated = formatOperationFailure(mismatch);
+					const reason =
+						translations[language][
+							"failure.reason.remote-file-changed"
+						]!;
+					assert.equal(translated.split(reason).length, 2);
+					assert.equal(translated.split(mismatch.code).length, 2);
+					assert.ok(
+						formatOperationFailure({
+							...mismatch,
+							message: "peer.md",
+						}).includes("peer.md"),
+					);
+					assert.ok(!message.includes(error.message));
+					assert.ok(
+						!message.includes(
+							translations[language]["failure.next.safety"]!,
+						),
+					);
+					assert.ok(
+						formatOperationFailure(
+							before,
+							"specific-action",
+						).includes("specific-action"),
+					);
+				}
+			} finally {
+				setLanguagePreference("system");
+			}
+			assert.deepEqual(failure.summary, before);
+		}
 		if (error === changed) {
 			assert.equal(failure.cause, changed);
 			const before = structuredClone(failure.summary);

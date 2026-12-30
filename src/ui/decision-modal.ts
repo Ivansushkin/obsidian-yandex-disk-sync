@@ -55,14 +55,12 @@ export class DecisionModal<T extends string | null> extends Modal {
 export function confirmHiddenSync(
 	app: App,
 	migration: boolean,
-	applyPatterns = false,
 ): Promise<boolean> {
 	return new Promise((resolve) =>
 		new DecisionModal(
 			app,
 			t("settings.sync_hidden"),
 			(migration ? t("settings.hidden_migration") + " " : "") +
-				(applyPatterns ? t("settings.hidden_apply_before") + " " : "") +
 				t("settings.hidden_warning", {
 					configDir: app.vault.configDir,
 				}),

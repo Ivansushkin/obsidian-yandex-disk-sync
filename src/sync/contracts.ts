@@ -5,6 +5,9 @@ import type {
 import type { FailureSummary } from "../errors";
 import type { LocalSyncState, SyncSessionKind, SyncState } from "../types";
 
+/** A skipped destructive drain forbids ordinary reconciliation in this session. */
+export type SyncPreparation = void | "receive-only";
+
 export type SyncEventCallback = (state: SyncState) => void;
 
 /** Publish only these reconciliation fields after their coherent device snapshot is saved. */
@@ -63,6 +66,8 @@ export interface PhysicalRewriteUploadProof {
 }
 
 export interface SyncRunOptions {
+	/** Already saved by the same user action before its OAuth replay. */
+	receivedBeforeRefresh?: number;
 	/** Identify activation requests independently of progress notification policy. */
 	trigger?: "manual" | "automatic" | "maintenance";
 	/** One explicit, epoch-bound choice; never retained across replacement generations. */
@@ -107,6 +112,8 @@ export interface ForceRunOptions {
 }
 
 export interface SyncLifecycleContext {
+	/** Release a preparation that never reached the watcher pause boundary. */
+	preparationSignal?: AbortSignal;
 	sessionId: string;
 	kind: SyncSessionKind;
 	startup?: boolean;

@@ -41,6 +41,8 @@ export interface LocalWriteGuard {
 	validateBeforeWrite?: () => Promise<void>;
 	hasPortableCollision?: (path: string) => boolean;
 	beforeWrite?: () => void | (() => void);
+	/** Record an admitted write only after its final bytes have been verified. */
+	onVerified?: () => Promise<void>;
 }
 
 export class LocalFileChangedError extends ConcurrentSyncChangeError {
@@ -531,6 +533,9 @@ export class VaultAdapter {
 		}
 		if (guard.expectedSha256 === null && hasHiddenSegment(path)) {
 			await this.createHiddenFile(path, content, guard, assertActive);
+			if (guard.onVerified) {
+				await guard.onVerified();
+			}
 			assertActive?.();
 			return;
 		}
@@ -565,6 +570,9 @@ export class VaultAdapter {
 			}
 		}, guard.beforeWrite);
 		await this.assertLocalIdentity(path, guard.incomingSha256);
+		if (guard.onVerified) {
+			await guard.onVerified();
+		}
 	}
 
 	/** Reuse only an unchanged prefix of the live Vault listing, even when events were lost. */

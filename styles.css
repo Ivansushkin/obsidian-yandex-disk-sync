@@ -823,12 +823,23 @@
 	white-space: normal;
 }
 
-/* Notices belong to the settings view rather than the workspace. */
+/* Keep a sticky fallback for settings layouts without a separate tab frame. */
 .yd-settings-notices {
 	position: sticky;
-	top: 0;
+	top: 12px;
+	height: 0;
 	z-index: 2;
 	pointer-events: none;
+}
+
+.yd-settings-notices.yd-settings-notices-framed {
+	position: absolute;
+	inset: 12px 24px auto 12px;
+	height: auto;
+}
+
+.is-phone .mod-sidebar-layout .yd-settings-notices {
+	top: calc(var(--modal-header-height) + 12px);
 }
 
 .yd-settings-notice {
@@ -846,7 +857,7 @@
 	box-sizing: border-box;
 	width: fit-content;
 	max-width: min(100%, 60ch);
-	margin-inline: auto;
+	margin-left: auto;
 	padding: 6px 12px;
 	font-size: var(--font-ui-small);
 	line-height: 1.4;

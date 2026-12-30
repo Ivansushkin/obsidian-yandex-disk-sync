@@ -5,6 +5,7 @@ import {
 } from "./workflows/force-state";
 import {
 	OperationFailure,
+	UploadPendingError,
 	RemoteReadInterruptedError,
 	type FailureContext,
 	type FailureSummary,
@@ -18,6 +19,7 @@ import type { SyncError, SyncResult } from "../types";
 
 import {
 	AmbiguousRemoteIndexStateError,
+	CanonicalReadConflictError,
 	RemoteIndexContentMismatchError,
 	RemoteIndexLockedError,
 	RemoteIndexTransactionError,
@@ -40,11 +42,6 @@ export function formatOperationFailure(
 	failure: FailureSummary,
 	nextAction?: string,
 ): string {
-	const location = failure.path ? ` · ${failure.path}` : "";
-	const stageKey = `failure.stage.${failure.stage}`;
-	const translated = t(stageKey);
-	const stage =
-		translated === stageKey ? t("failure.stage.unknown") : translated;
 	const reasons: Record<string, string> = {
 		"force-recovery-pending": "force.recovery_pending",
 		"local-state-blocked": "storage.blocked",
@@ -72,10 +69,27 @@ export function formatOperationFailure(
 				: reason !== reasonKey
 					? reason
 					: failure.message;
+	const received = failure.receivedFiles
+		? t("uploads.received", { count: failure.receivedFiles }) + " "
+		: "";
+	const pending = failure.code === "upload-pending";
 	const details =
-		message !== failure.message && failure.message
+		message !== failure.message &&
+		failure.message &&
+		failure.message !== failure.code &&
+		!(pending && failure.message === UploadPendingError.description)
 			? ` ${t("failure.details", { message: failure.message })}`
 			: "";
+	if (pending) {
+		return (
+			received + message + details + (nextAction ? " " + nextAction : "")
+		);
+	}
+	const location = failure.path ? ` · ${failure.path}` : "";
+	const stageKey = `failure.stage.${failure.stage}`;
+	const translated = t(stageKey);
+	const stage =
+		translated === stageKey ? t("failure.stage.unknown") : translated;
 	const nextKey =
 		failure.code === "force-source-format"
 			? "force-source-format"
@@ -84,7 +98,10 @@ export function formatOperationFailure(
 				: failure.code === "local-persistence"
 					? "local-persistence"
 					: failure.category;
-	return `${t(`failure.category.${failure.category}`)} [${failure.code}] · ${t("failure.stage", { stage })}${location}: ${message}${details} ${t(`failure.outcome.${failure.outcome ?? "unknown"}`)} ${nextAction ?? t(`failure.next.${nextKey}`)}`;
+	return (
+		received +
+		`${t(`failure.category.${failure.category}`)} [${failure.code}] · ${t("failure.stage", { stage })}${location}: ${message}${details} ${t(`failure.outcome.${failure.outcome ?? "unknown"}`)} ${nextAction ?? t(`failure.next.${nextKey}`)}`
+	);
 }
 
 /** Preserve the first reason and total failures without exposing raw exceptions. */
@@ -105,6 +122,9 @@ export function formatSyncErrorSummary(errors: readonly SyncError[]): string {
 			},
 			first.code ? { category: "safety", code: first.code } : undefined,
 		).summary;
+	if (errors.length === 1 && failure.code === "upload-pending") {
+		return formatOperationFailure(failure);
+	}
 	return `${formatOperationFailure(failure)} (${count})`;
 }
 
@@ -126,11 +146,26 @@ export function createSyncFailure(
 	}
 	const code =
 		error instanceof Error ? classifyDomainError(error) : undefined;
-	return new OperationFailure(
+	const failure = new OperationFailure(
 		error,
 		context,
 		code ? { category: "safety", code } : undefined,
 	);
+	if (
+		findErrorCause(
+			error,
+			(cause) =>
+				(cause instanceof UploadPendingError &&
+					cause.awaitingAcceptedFile) ||
+				cause instanceof CanonicalReadConflictError,
+		) &&
+		(failure.summary.code === "upload-pending" ||
+			failure.summary.code === "canonical-concurrent" ||
+			failure.summary.category === "unavailable")
+	) {
+		failure.summary.receiptCheck = true;
+	}
+	return failure;
 }
 
 /** Keep legacy SyncError fields alongside the safe shared projection. */
@@ -364,7 +399,11 @@ function classifyDomainError(error: Error): string | undefined {
 }
 
 /** Publish a coherent first failure and partial outcome after all started work settles. */
-export function summarizeSyncFailure(result: SyncResult, stage: string): void {
+export function summarizeSyncFailure(
+	result: SyncResult,
+	stage: string,
+	receivedFiles?: number,
+): void {
 	const partial =
 		result.uploaded +
 			result.downloaded +
@@ -383,8 +422,12 @@ export function summarizeSyncFailure(result: SyncResult, stage: string): void {
 			error.failure = failure.summary;
 			error.failureCause = failure;
 		}
-		if (partial) {
-			error.failure = { ...error.failure, outcome: "partial" };
+		if (partial || receivedFiles) {
+			error.failure = {
+				...error.failure,
+				outcome: "partial",
+				...(receivedFiles ? { receivedFiles } : {}),
+			};
 		}
 	}
 	result.failure = result.errors[0]?.failure;

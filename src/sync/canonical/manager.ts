@@ -94,6 +94,7 @@ import {
 import {
 	RemoteIndexTransactionError,
 	RemoteIndexConcurrentModificationError,
+	CanonicalReadConflictError,
 	ForceBackupStaleError,
 	PortablePathCollisionError,
 	LegacyPluginDataExposureError,
@@ -1808,6 +1809,11 @@ export class IndexManager {
 					);
 			assertConfiguration();
 			if (readOnlyCanonical && discovery.locks.length > 0) {
+				if (discovery.locks.length === 1 && !discovery.path) {
+					throw new CanonicalReadConflictError(
+						"Read-only canonical observation is locked",
+					);
+				}
 				throw new RemoteIndexConcurrentModificationError(
 					"Read-only canonical observation is locked",
 				);
@@ -1898,6 +1904,16 @@ export class IndexManager {
 					signatures.set(current, actual);
 				}
 				if (actual !== expected) {
+					if (
+						readOnlyCanonical &&
+						!current.index.maintenance &&
+						current.index.epoch === this.getObservedEpoch() &&
+						current.index.revision >= this.getObservedRevision()
+					) {
+						throw new CanonicalReadConflictError(
+							"Canonical changed during receipt verification",
+						);
+					}
 					throw new Error(
 						"Canonical changed during initial remote receive; retry required",
 					);

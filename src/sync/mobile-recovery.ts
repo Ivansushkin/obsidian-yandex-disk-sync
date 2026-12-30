@@ -57,6 +57,10 @@ export function mobileRecoveryOutcome(
 	if (result?.success) {
 		return "success";
 	}
+	if (result?.awaitingUpload) {
+		// The configured interval owns receipt checks, including a temporary read failure.
+		return "blocked";
+	}
 	if (result?.deferred) {
 		return "retryable";
 	}

@@ -4,7 +4,11 @@
 
 import { App, TFile, TFolder, EventRef } from "obsidian";
 import type { SyncEngine } from "../engine";
-import type { SyncLifecycleContext, SyncLifecycleOutcome } from "../contracts";
+import type {
+	SyncLifecycleContext,
+	SyncLifecycleOutcome,
+	SyncPreparation,
+} from "../contracts";
 import type { SyncResult, YandexDiskSyncSettings } from "../../types";
 import { logger } from "../../utils/logger";
 import type { FailureSummary } from "../../errors";
@@ -190,7 +194,8 @@ export class FileWatcher {
 	 */
 	updateSettings(settings: YandexDiskSyncSettings): void {
 		this.settings = settings;
-		if (!settings.enableRealtimeSync) {
+		// Temporary observation protects full-sync writes even when realtime is off.
+		if (!settings.enableRealtimeSync && !this.observeOnly) {
 			this.stop();
 		}
 	}
@@ -328,11 +333,23 @@ export class FileWatcher {
 	 * Freeze realtime scheduling and settle destructive work that predates a
 	 * full-sync request before that full session enters the coordinator queue.
 	 */
-	async prepareForSync(context: SyncLifecycleContext): Promise<void> {
+	async prepareForSync(
+		context: SyncLifecycleContext,
+	): Promise<SyncPreparation> {
 		if (context.kind !== "full") {
 			return;
 		}
 		this.isPreparingFullSync = true;
+		context.preparationSignal?.addEventListener(
+			"abort",
+			() => {
+				if (this.preparedFullBarrier?.sessionId === context.sessionId) {
+					this.preparedFullBarrier = null;
+					this.isPreparingFullSync = false;
+				}
+			},
+			{ once: true },
+		);
 		this.drainPendingFileEvents();
 		const cutoffEventIds = new Set(
 			this.deferredEvents.flatMap((event) => {
@@ -388,7 +405,10 @@ export class FileWatcher {
 						),
 			);
 			if (destructiveIds.size > 0) {
-				await this.syncEngine.prepareWatcherDrain?.();
+				const mode = await this.syncEngine.prepareWatcherDrain?.();
+				if (mode === "receive-only") {
+					return mode;
+				}
 				await this.flushDeferredEvents(destructiveIds);
 			}
 			const unresolved = this.deferredEvents.filter((event) => {
@@ -487,6 +507,13 @@ export class FileWatcher {
 	 * Resume file watching after full synchronization
 	 */
 	async resumeAfterSync(outcome: SyncLifecycleOutcome): Promise<void> {
+		if (
+			this.preparedFullBarrier?.sessionId === outcome.sessionId &&
+			!this.syncPauseDepth
+		) {
+			// No pause was acquired. The preparation signal releases this barrier.
+			return;
+		}
 		this.syncPauseDepth = Math.max(0, this.syncPauseDepth - 1);
 		if (this.syncPauseDepth > 0) {
 			return;

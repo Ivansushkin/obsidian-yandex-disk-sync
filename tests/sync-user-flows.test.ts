@@ -20,6 +20,7 @@ import {
 	MemoryDisk,
 	bytes,
 	codecFor,
+	delayUpload,
 	managedDevices,
 	runConfirmedForce,
 	seedForceEncryption,
@@ -3964,48 +3965,6 @@ for (const folder of [false, true]) {
 	});
 }
 
-/** Delay the first body for this target while other uploads proceed normally. */
-function delayUpload(
-	disk: MemoryDisk,
-	target: string,
-	loseResponse = false,
-	onDispatch?: () => void,
-) {
-	const request = disk.request.bind(disk);
-	let apply: (() => Promise<unknown>) | undefined;
-	const held = {
-		puts: 0,
-		async apply() {
-			assert.ok(apply);
-			await apply();
-		},
-	};
-	disk.request = async (params, accepted) => {
-		const url = new URL(params.url);
-		if (
-			params.method === "PUT" &&
-			url.pathname === "/upload" &&
-			url.searchParams.get("path") === target &&
-			++held.puts === 1
-		) {
-			onDispatch?.();
-			apply = () => request(params, true);
-			if (loseResponse) {
-				throw new Error("No response after dispatch");
-			}
-			return {
-				status: 202,
-				json: {},
-				arrayBuffer: new ArrayBuffer(0),
-				text: "",
-				headers: {},
-			};
-		}
-		return request(params, accepted);
-	};
-	return held;
-}
-
 test("accepted PUT survives JSON restart and a later edit without publishing invisible content", async (t) => {
 	const make = managedDevices(t);
 	for (const lostResponse of [false, true]) {
@@ -4054,7 +4013,12 @@ test("accepted PUT survives JSON restart and a later edit without publishing inv
 				pending,
 			);
 			assert.equal(
-				(await next.engine.checkPendingUploads()).unresolved,
+				(
+					await next.client.inspectPendingUploads(
+						next.engine.createReadLifetimeGuard(),
+						false,
+					)
+				).unresolved,
 				1,
 			);
 			if (!lostResponse) {
@@ -4119,7 +4083,12 @@ test("pending upload persistence failure or revocation before dispatch leaves no
 			const interrupted = make(disk, "a", null, a.vault, atSave);
 			for (let i = 0; i < 5; i++) {
 				assert.equal(
-					(await interrupted.engine.checkPendingUploads()).unresolved,
+					(
+						await interrupted.client.inspectPendingUploads(
+							interrupted.engine.createReadLifetimeGuard(),
+							false,
+						)
+					).unresolved,
 					1,
 				);
 			}
@@ -4297,7 +4266,15 @@ test("checking a legacy operation leaves reconciliation to full sync", async (t)
 		const next = make(disk, "a", codec, a.vault, saved);
 		next.vault.put(path, bytes("later"));
 		next.vault.put("other.md", bytes("other"));
-		assert.equal((await next.engine.checkPendingUploads()).unresolved, 1);
+		assert.equal(
+			(
+				await next.client.inspectPendingUploads(
+					next.engine.createReadLifetimeGuard(),
+					false,
+				)
+			).unresolved,
+			1,
+		);
 		assert.equal(held.puts, 1);
 		const after = await next.canonical();
 		assert.deepEqual(after.files, before.files);
@@ -4824,9 +4801,56 @@ test("repeated lost overwrites keep bounded evidence of the oldest write", async
 	await b.assertSettled({ [path]: "published", [copy]: "lost0" });
 });
 
+test("pending receive reuses stable canonical bytes within one full", async (t) => {
+	const make = managedDevices(t);
+	const disk = new MemoryDisk();
+	const a = make(disk, "a", null);
+	a.index.getLocalIndex().remoteScope = {
+		remotePath: "vault",
+		rootResourceId: disk.identity + ":vault",
+	};
+	a.vault.put("note.md", bytes("base"));
+	await a.full();
+	const held = delayUpload(disk, "vault/note.md");
+	a.vault.put("note.md", bytes("next"));
+	assert.equal((await a.engine.fullSync()).failure?.code, "upload-pending");
+	const before = a.crash();
+	const next = make(disk, "a", null, a.vault, before);
+	const remote = new Map(disk.files);
+	for (let i = 0; i < 2; i++) {
+		let bodies = 0;
+		disk.beforeRequest = async (method, endpoint, path) => {
+			if (
+				method === "GET" &&
+				endpoint === "/download" &&
+				path === "vault/.obsidian-sync-index.json"
+			) {
+				bodies++;
+			}
+		};
+		const result = await next.engine.fullSync();
+		assert.equal(result.awaitingUpload, true);
+		assert.equal(result.downloaded, 0);
+		assert.equal(bodies, 1);
+		assert.deepEqual(
+			next.lastSaved().pendingUploads,
+			before.pendingUploads,
+		);
+		assert.deepEqual(disk.files, remote);
+		assert.equal(held.puts, 1);
+	}
+});
+
 test("pending user upload permits independent new downloads only", async (t) => {
 	const make = managedDevices(t);
-	for (const encrypted of [false, true]) {
+	for (const [encrypted, action] of [
+		[false, "none"],
+		[true, "none"],
+		[false, "move"],
+		[true, "move"],
+		[false, "delete"],
+		[true, "delete"],
+	] as const) {
 		const disk = new MemoryDisk(),
 			codec = await codecFor(encrypted),
 			a = make(disk, "a", codec),
@@ -4835,7 +4859,7 @@ test("pending user upload permits independent new downloads only", async (t) => 
 			remotePath: "vault",
 			rootResourceId: disk.identity + ":vault",
 		};
-		for (const p of ["first.md", "second.md", "existing.md"]) {
+		for (const p of ["first.md", "second.md", "existing.md", "queued.md"]) {
 			a.vault.put(p, bytes("before"));
 		}
 		await a.full();
@@ -4905,27 +4929,91 @@ test("pending user upload permits independent new downloads only", async (t) => 
 			}
 		};
 		const beforeRevision = restarted.index.getObservedRevision();
-		const report = await restarted.engine.checkPendingUploads();
-		assert.equal(report.confirmed, 1);
-		assert.equal(report.unresolved, 1);
-		assert.deepEqual(restarted.lastSaved().pendingUploads, [
-			snap.pendingUploads[0],
-		]);
-		assert.equal(report.canReceiveNew, true);
 		restarted.engine.pause();
-		await assert.rejects(restarted.engine.receiveNewFilesWhilePending());
+		assert.equal((await restarted.engine.fullSync()).success, false);
+		restarted.assertLocal("notes/new.md");
+		assert.deepEqual(
+			restarted.lastSaved().pendingUploads,
+			snap.pendingUploads,
+		);
 		restarted.engine.resume();
+		restarted.settings.debounceDelay = 60000;
 		restarted.start();
-		const received = await restarted.engine.receiveNewFilesWhilePending();
+		if (action === "move") {
+			restarted.vault.rename("queued.md", "moved.md");
+		}
+		if (action === "delete") {
+			restarted.vault.remove("queued.md");
+		}
+		const before = await restarted.saved();
+		assert.equal(
+			before.pendingWatcherEvents.length,
+			action === "none" ? 0 : 1,
+		);
+		const received = await restarted.engine.fullSync({
+			trigger: action === "move" ? "manual" : "automatic",
+		});
+		assert.equal(received.failure?.code, "upload-pending");
+		assert.equal(received.success, false);
 		assert.equal(received.downloaded, 1);
-		assert.equal(received.unresolved, 1);
+		assert.equal(received.failure?.receivedFiles, 1);
+		assert.equal(received.failure?.outcome, "partial");
+		const afterReceive = restarted.lastSaved();
+		assert.deepEqual(
+			afterReceive.pendingWatcherEvents,
+			before.pendingWatcherEvents,
+		);
+		assert.equal(
+			afterReceive.localState.lastSyncTime,
+			before.localState.lastSyncTime,
+		);
+		assert.deepEqual(afterReceive.pendingUploads, [snap.pendingUploads[0]]);
+		assert.deepEqual(
+			restarted.index.getPendingMutations(),
+			snap.pendingMutations,
+		);
+		assert.equal(restarted.index.getObservedRevision(), beforeRevision);
+		assert.ok(afterReceive.localState.files["notes/new.md"]);
 		restarted.assertLocal("notes/new.md", "new");
 		restarted.assertLocal("existing.md", "before");
 		restarted.assertLocal(".aux/excluded");
-		assert.equal(
-			(await restarted.engine.receiveNewFilesWhilePending()).downloaded,
-			0,
-		);
+		const retry = await restarted.engine.fullSync({
+			trigger: "manual",
+		});
+		assert.equal(retry.failure?.code, "upload-pending");
+		assert.equal(retry.downloaded, 0);
+		if (action !== "none") {
+			assert.deepEqual(writes, []);
+			assert.deepEqual(
+				restarted.lastSaved().pendingWatcherEvents,
+				before.pendingWatcherEvents,
+			);
+			disk.beforeRequest = undefined;
+			if (action === "move") {
+				const off = restarted.engine.onSyncPrepare(async () => {
+					await held.get(snap.pendingUploads![0]!.path)!();
+				});
+				const race = await restarted.engine.fullSync();
+				off();
+				assert.equal(race.deferred, true);
+				assert.deepEqual(
+					restarted.lastSaved().pendingWatcherEvents,
+					before.pendingWatcherEvents,
+				);
+				restarted.assertLocal("existing.md", "before");
+			} else {
+				await held.get(snap.pendingUploads[0]!.path)!();
+			}
+			await restarted.full();
+			assert.deepEqual(restarted.watcher.getDeferredEvents(), []);
+			restarted.assertLocal("existing.md", "changed");
+			restarted.assertLocal("queued.md");
+			restarted.assertLocal(
+				"moved.md",
+				action === "move" ? "before" : undefined,
+			);
+			continue;
+		}
 		restarted.settings.syncHiddenFiles = true;
 		const lookup = restarted.vault.getAbstractFileByPath.bind(
 			restarted.vault,
@@ -4943,7 +5031,7 @@ test("pending user upload permits independent new downloads only", async (t) => 
 			}
 			return file;
 		};
-		await assert.rejects(restarted.engine.receiveNewFilesWhilePending());
+		assert.equal((await restarted.engine.fullSync()).success, false);
 		restarted.assertLocal(".aux/excluded", "local");
 		restarted.assertLocal(".aux/Alias.md", "original");
 		restarted.assertLocal(".aux/alias.md");
@@ -5039,7 +5127,12 @@ test("completed upload superseded before restart preserves the newer revision", 
 		next.vault.put(path, bytes("next local edit"));
 		for (let i = 0; i < 4; i++) {
 			assert.equal(
-				(await next.engine.checkPendingUploads()).unresolved,
+				(
+					await next.client.inspectPendingUploads(
+						next.engine.createReadLifetimeGuard(),
+						false,
+					)
+				).unresolved,
 				1,
 			);
 		}

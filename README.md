@@ -84,11 +84,16 @@ default, then uploads local-only files.
 - The command palette offers sync, pause/resume and backup. Open **YD** for
   progress, last success, errors, controls and logs. An idle indicator does
   not confirm that you have received other devices' changes.
-- For an unconfirmed upload, use **Check again** in File filters. **Get new
-  files** appears when independent downloads are safe. If an old upload
+- Full sync checks unconfirmed uploads automatically. While waiting, it can
+  download new files that do not overlap your changes. If an old upload
   arrives late, full sync on a device with the published contents restores
   them under the original name and keeps different bytes in a conflict file.
   A device without those contents waits for another device to restore the file.
+- Once Disk accepts a file, scheduled checks continue after a restart, a
+  temporary connection loss or a change on another device. If you paused
+  sync, press **Resume synchronization** once. The status shows when the plugin will
+  check automatically. A zero interval leaves checks to the regular sync
+  command. You do not need to upload the file again.
 
 ### File filters
 
@@ -107,6 +112,19 @@ later in File filters.
 - Both lists apply together when you leave settings, start manual sync there
   or change the switch. Hidden files use the same conflict rules as notes.
   Root `.trash`, service files, this plugin's own data and `.backup` stay excluded.
+
+Enter one pattern per line. `*` matches within one path segment. `**` can
+also match across folder boundaries.
+
+| Include patterns     | Hidden files | Files selected                                     |
+| -------------------- | ------------ | -------------------------------------------------- |
+| Empty or `**`        | Off          | Regular files at any depth                         |
+| `**` and `.obsidian` | Off          | Regular files and eligible contents of `.obsidian` |
+| Only `.obsidian`     | Off          | Only eligible contents of `.obsidian`              |
+| `**`                 | On           | Regular and hidden files at any depth              |
+
+Exclusions apply to every row. `workspace.json` excludes the file at the
+vault root. Use `.obsidian/workspace.json` for the file inside settings.
 
 Review exclusions such as `.git/**` first. Hidden folders can contain private
 data and executable plugin code. Sync only trusted vaults. Some settings
@@ -162,8 +180,8 @@ and protected paths. Excluded files and the running sync plugin are preserved.
 An unreadable source blocks replacement. Full sync resumes only after checking
 the replacement, filters and remaining targets. If the selection changed,
 restore the previous filters and hidden files setting or confirm a new replacement.
-Settings shows the remaining work and lets you check for a completed replacement
-on another device. If an upload is still unconfirmed, use **Check again**.
+The Force sync section shows the remaining work and lets you check for a
+completed replacement on another device.
 
 Let other devices finish uploading before starting Force. Requests already sent
 can still change files or the index. Restart Obsidian after replacing its settings.

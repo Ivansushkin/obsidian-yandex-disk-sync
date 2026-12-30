@@ -1,3 +1,4 @@
+import type { CanonicalReadSession } from "../sync/canonical/manager";
 import type {
 	UploadJournal,
 	UploadReview,
@@ -176,8 +177,14 @@ export class YandexDiskClient {
 		);
 	}
 
+	canAwaitFileUploads(): boolean {
+		return this.uploadJournal?.canAwaitFileUploads() ?? false;
+	}
+
 	async inspectPendingUploads(
 		assertActive: () => void,
+		reconcile = false,
+		read?: CanonicalReadSession,
 	): Promise<UploadReview> {
 		const version = this.readConfigurationVersion;
 		if (!this.uploadJournal) {
@@ -189,6 +196,8 @@ export class YandexDiskClient {
 				assertActive();
 				this.assertUploadConfiguration(version);
 			},
+			reconcile,
+			read,
 		);
 	}
 
@@ -1681,18 +1690,29 @@ export class YandexDiskClient {
 			if (intent && !lostResponse) {
 				await this.uploadJournal!.recordAcceptance(intent);
 			}
+			const acceptedFile =
+				!lostResponse &&
+				intent?.kind === "file" &&
+				!raw &&
+				!confirmPublication;
+			let checkingReceipt = false;
 			try {
 				this.assertUploadConfiguration(version);
+				checkingReceipt = acceptedFile;
 				const confirmed = confirmPublication
 					? await confirmPublication()
-					: (await this.confirmAcceptedUpload(
+					: await this.confirmAcceptedUpload(
 							path,
 							sha256 ?? (await computeSha256(bodyContent)),
 							assertCurrent,
-						)) &&
-						(!confirmAmbiguousResult ||
-							(await confirmAmbiguousResult()));
-				if (confirmed) {
+						);
+				checkingReceipt = false;
+				if (
+					confirmed &&
+					(confirmPublication ||
+						!confirmAmbiguousResult ||
+						(await confirmAmbiguousResult()))
+				) {
 					if (!confirmPublication) {
 						await assertCurrent();
 					}
@@ -1702,7 +1722,18 @@ export class YandexDiskClient {
 					return;
 				}
 			} catch (error) {
-				// Keep the original read error for ordinary retries and connectivity diagnostics.
+				if (checkingReceipt) {
+					if (
+						error instanceof RemoteHttpError &&
+						(error.status === 401 || error.status === 403)
+					) {
+						throw error;
+					}
+					throw (
+						UploadPendingError.interruptedCheck(error) ??
+						new UploadPendingError()
+					);
+				}
 				if (
 					lostResponse &&
 					confirmAmbiguousResult &&
@@ -1710,8 +1741,9 @@ export class YandexDiskClient {
 				) {
 					throw error;
 				}
+				throw new UploadPendingError();
 			}
-			throw new UploadPendingError();
+			throw new UploadPendingError(acceptedFile);
 		};
 		try {
 			let lastError: Error | null = null;

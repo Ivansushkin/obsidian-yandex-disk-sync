@@ -12,7 +12,9 @@ export class SyncScheduler {
 	private settings: YandexDiskSyncSettings;
 
 	private intervalId: number | null = null;
-	private isRunning = false;
+	get isRunning(): boolean {
+		return this.intervalId !== null;
+	}
 	private generation = 0;
 	private canStartAutomatic: () => boolean = () => true;
 	private deferred: () => void = () => {};
@@ -73,7 +75,6 @@ export class SyncScheduler {
 			}
 		}, intervalMs);
 
-		this.isRunning = true;
 		logger.info(
 			`SyncScheduler started with ${intervalMinutes} minute interval`,
 		);
@@ -84,16 +85,11 @@ export class SyncScheduler {
 	 */
 	stop(): void {
 		this.generation++;
-		if (!this.isRunning) {
+		if (this.intervalId === null) {
 			return;
 		}
-
-		if (this.intervalId) {
-			window.clearInterval(this.intervalId);
-			this.intervalId = null;
-		}
-
-		this.isRunning = false;
+		window.clearInterval(this.intervalId);
+		this.intervalId = null;
 		logger.info("SyncScheduler stopped");
 	}
 

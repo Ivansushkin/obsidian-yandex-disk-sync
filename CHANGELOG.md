@@ -1,5 +1,65 @@
 # Changelog
 
+## 2.6.1
+
+Changes since `2.6.0`. Requires Obsidian `1.13.1` or later.
+
+### Changed
+
+- Scheduled and manual full sync now check pending uploads automatically.
+  While Disk processes an upload, sync can download new files that do not
+  overlap your changes. The **Check again** and **Get new files** buttons
+  have been removed.
+- File filters no longer show recovery controls, save instructions or an
+  unapplied changes notice. If a replacement stops, **Force Sync** shows the
+  remaining work and any choices you need to make.
+- Sync status and other messages now stay in the top-right corner of the
+  settings pane as you scroll. They leave the controls underneath clickable.
+
+### Fixed
+
+- The hidden file sync switch responds on the first click. You can edit both
+  filter lists and immediately change the switch. Cancelling keeps your edits
+  in the fields without starting a sync.
+- The encryption switch opens the password prompt on the first click.
+- Pending renames and deletions no longer block downloads of unrelated new
+  files while Disk confirms a file upload. Queued changes keep their order.
+- If full sync stops during preparation, real-time sync can pick up local
+  edits again once sync resumes.
+- Pausing sync or changing logging or indicator visibility while a new file
+  is being saved no longer causes a false conflict when another device
+  edits that file.
+- Scheduled sync keeps checking accepted uploads after a restart, a temporary
+  network failure during verification or an index update on another device.
+  It does not resend the file while waiting for confirmation.
+- If Disk is still processing an upload, press **Resume synchronization**
+  only once after a pause. The status shows whether sync will check again
+  automatically. With a zero interval, the next manual sync checks the upload.
+- While an upload is pending, the status shows how many new files were saved
+  and why a download stopped. The count survives an access renewal attempt,
+  even if it fails. Successful renewal needs no new sign-in.
+- The Force Sync dialog and settings now show the remaining work for the
+  same replacement. Renewing access while checking a newer replacement
+  no longer requires a second confirmation.
+
+### File filter tips
+
+- Leaving **Include patterns** empty has the same effect as entering `**`
+  alone. Both select ordinary files at every depth. The hidden file switch
+  determines whether hidden files are included too.
+- To sync ordinary files and just one hidden folder, leave the switch off,
+  keep `**` on the first line and add `.obsidian` on the next. Entering only
+  `.obsidian` limits sync to that folder.
+- Exclusions always win. Paths start at the vault root, so use
+  `.obsidian/workspace.json` and `.obsidian/cache/**` to skip those items
+  inside `.obsidian`. Plain `workspace.json` and `cache` apply at the root.
+
+### For maintainers
+
+- Both GitHub Actions release workflows now use the repository secret
+  `YANDEX_OAUTH_CLIENT_SECRET`, matching the local build variable.
+  Existing connections need no changes for this rename.
+
 ## 2.6.0
 
 Changes since `2.5.0`. Requires Obsidian `1.13.1` or later.

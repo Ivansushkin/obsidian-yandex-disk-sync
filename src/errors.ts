@@ -22,17 +22,40 @@ export function isConcurrentSyncChange(error: unknown): boolean {
 /** Stop this pass while a dispatched PUT has no verified result. */
 export class UploadPendingError extends Error {
 	readonly code = "upload-pending";
-	constructor() {
-		super(
-			"Upload completion is unknown. Check again before sending another version.",
-		);
+	static readonly description =
+		"Disk has not confirmed the upload. Full sync will check it automatically.";
+	constructor(
+		readonly awaitingAcceptedFile = false,
+		readonly cause?: OperationFailure,
+	) {
+		super(UploadPendingError.description);
 		this.name = "UploadPendingError";
+		Object.defineProperty(this, "cause", { enumerable: false });
 		withFailureContext(this, {
 			stage: "upload",
 			action: "put",
 			outcome: "write-unconfirmed",
 			requestState: "completed",
 		});
+	}
+
+	/** Preserve a transport failure only at the receipt read of a known 202. */
+	static interruptedCheck(error: unknown): UploadPendingError | undefined {
+		if (!(
+			error instanceof NetworkRequestError ||
+			error instanceof RemoteReadTimeoutError ||
+			error instanceof RemoteHttpError
+		)) {
+			return undefined;
+		}
+		const failure = new OperationFailure(error, {
+			stage: "upload-verification",
+			action: "read",
+			outcome: "write-unconfirmed",
+		});
+		return failure.summary.category === "unavailable"
+			? new UploadPendingError(true, failure)
+			: undefined;
 	}
 }
 
@@ -88,6 +111,9 @@ export function withFailureContext(
 
 /** Safe, ephemeral projection shared by every status surface. Never persist it. */
 export interface FailureSummary extends FailureContext {
+	receivedFiles?: number;
+	/** Source of a temporary stop. Only the owning journal can authorize another check. */
+	receiptCheck?: true;
 	category: FailureCategory;
 	code: string;
 	message: string;
@@ -247,7 +273,12 @@ export class OperationFailure extends Error {
 		context: FailureContext,
 		domain?: { category: FailureCategory; code: string },
 	) {
-		if (isUploadPending(cause)) {
+		const pending = findErrorCause(
+			cause,
+			(item): item is UploadPendingError =>
+				item instanceof UploadPendingError,
+		);
+		if (pending && !pending.cause) {
 			domain = { category: "safety", code: "upload-pending" };
 		}
 		const contextualCause = findErrorCause(cause, (candidate) =>
@@ -257,7 +288,9 @@ export class OperationFailure extends Error {
 			? failureContexts.get(contextualCause)
 			: undefined;
 		const inherited =
-			cause instanceof OperationFailure ? cause.summary : undefined;
+			cause instanceof OperationFailure
+				? cause.summary
+				: pending?.cause?.summary;
 		const api = findErrorCause(
 			cause,
 			(candidate): candidate is RemoteHttpError =>

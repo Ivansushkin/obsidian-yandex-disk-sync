@@ -5,7 +5,7 @@ import type { FailureSummary } from "../errors";
 import { App, Modal, Setting, type ButtonComponent } from "obsidian";
 import { t } from "../i18n";
 import { createSyncFailure, formatOperationFailure } from "../sync/errors";
-import { formatForceActivity, formatForceResult } from "./force-sync-progress";
+import { formatForceActivity } from "./force-sync-progress";
 import {
 	getNewEncryptionPasswordError,
 	NEW_ENCRYPTION_PASSWORD_LIMITS,
@@ -64,7 +64,7 @@ export class ForceSyncModal extends Modal {
 	}
 
 	/** Keep progress and the final result visible in the Force dialog. */
-	render(state: ForceFlowState): void {
+	render(state: ForceFlowState, result?: string): void {
 		if (this.closed) {
 			return;
 		}
@@ -78,7 +78,7 @@ export class ForceSyncModal extends Modal {
 			this.bodyEl.empty();
 			this.controlsEl.empty();
 			this.bodyEl.createDiv({
-				text: formatForceResult(state),
+				text: result ?? t("notice.force_flow_failed"),
 				cls: "force-sync-stage",
 				attr: { role: "status", "aria-live": "polite" },
 			});

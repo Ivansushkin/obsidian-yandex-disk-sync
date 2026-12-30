@@ -28,6 +28,7 @@ export type ForceOutcome =
 	| "cleanup-pending";
 
 export interface ForceFlowState {
+	replacementId?: string;
 	id: number;
 	direction: ForceDirection;
 	active: boolean;
@@ -338,7 +339,12 @@ export class ForceSyncController {
 				return;
 			}
 			confirmForceReplacementPlan(plan);
-			phase("syncing");
+			update({
+				phase: "syncing",
+				activity: undefined,
+				sourceProgress: undefined,
+				replacementId: plan.recovery.id,
+			});
 			const result = await this.deps.run(direction, {
 				forceReplacement: { plan, backupMode: choice },
 				onActivity: (activity) => update({ activity }),
