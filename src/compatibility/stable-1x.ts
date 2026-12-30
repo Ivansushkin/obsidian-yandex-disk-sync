@@ -22,11 +22,10 @@ export interface Stable1xPluginData {
 		| "enableRealtimeSync"
 		| "syncPatterns"
 		| "excludePatterns"
-		| "syncDotObsidian"
 		| "deviceId"
 		| "debounceDelay"
 		| "maxConcurrency"
-	>;
+	> & { syncDotObsidian: boolean };
 	localIndex: Stable1xIndex | null;
 }
 

@@ -109,6 +109,13 @@ export class ForceSourceChangedError extends Error {
 	}
 }
 
+export class LocalFolderBlocksFileError extends Error {
+	constructor(readonly path: string) {
+		super("Local folder blocks incoming file");
+		this.name = "LocalFolderBlocksFileError";
+	}
+}
+
 export class PortablePathCollisionError extends Error {
 	constructor() {
 		super(

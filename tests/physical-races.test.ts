@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { TFile, type App } from "obsidian";
-import { VaultAdapter } from "../src/api/vault-adapter";
+import { LocalFileChangedError, VaultAdapter } from "../src/api/vault-adapter";
+import { MemoryVault } from "./helpers/sync-flow";
 import type { YandexDiskClient } from "../src/api/yandex-client";
 import { EncryptionService, SALT_LENGTH } from "../src/crypto/encryption";
 import {
@@ -14,6 +15,7 @@ import {
 	deleteMoveSourceIfUnchanged,
 	type Dependencies as MoveDependencies,
 } from "../src/sync/files/remote-moves";
+import { conflictCandidates } from "../src/sync/reconciliation/conflicts";
 import { preserveLocalConflictCopy } from "../src/sync/reconciliation/conflict-settlement";
 import { type Dependencies as ReconciliationDependencies } from "../src/sync/reconciliation/context";
 import {
@@ -37,13 +39,24 @@ const bytes = (text: string) => new TextEncoder().encode(text).buffer;
 test("conflict preservation retains edited copies and reuses its own bytes after restart", async () => {
 	for (const race of [false, true]) {
 		let raced = false;
-		const preferred = "note_conflict_existing.md";
+		const losingBytes = bytes("losing version");
+		const losing = {
+			content: losingBytes,
+			sha256: await computeSha256(losingBytes),
+		};
+		const filtered = bytes("filtered");
+		const [preferred, alternate] = await conflictCandidates(
+			"note.md",
+			losing.sha256,
+		);
+		assert.ok(preferred && alternate);
 		const files = new Map([[preferred, bytes("offline conflict edit")]]);
 		const canonical = createEmptyIndex("device", "E");
 		canonical.files[preferred] = fileMetadata(preferred, {
-			sha256: await computeSha256(bytes("losing version")),
+			sha256: losing.sha256,
 		});
 		const vault = {
+			adapter: { stat: async () => null },
 			getAbstractFileByPath: (path: string) =>
 				files.has(path) ? Object.assign(new TFile(), { path }) : null,
 			getAllLoadedFiles: () =>
@@ -67,7 +80,6 @@ test("conflict preservation retains edited copies and reuses its own bytes after
 		const deps = {
 			settings: DEFAULT_SETTINGS,
 			yandexClient: { getLogicalResource: async () => null },
-			conflictResolver: { generateConflictName: () => preferred },
 			vaultAdapter: new VaultAdapter(
 				{ vault } as unknown as App,
 				DEFAULT_SETTINGS,
@@ -78,11 +90,21 @@ test("conflict preservation retains edited copies and reuses its own bytes after
 			},
 			expectWatcherEvent: () => {},
 		} as unknown as ReconciliationDependencies;
-		const target = await preserveLocalConflictCopy(
-			deps,
-			"note.md",
-			bytes("losing version"),
+		await assert.rejects(
+			preserveLocalConflictCopy(
+				{
+					...deps,
+					vaultAdapter: new VaultAdapter(
+						{ vault } as unknown as App,
+						{ ...DEFAULT_SETTINGS, syncPatterns: ["note.md"] },
+					),
+				},
+				"note.md",
+				{ content: filtered, sha256: await computeSha256(filtered) },
+			),
+			/filter/i,
 		);
+		const target = await preserveLocalConflictCopy(deps, "note.md", losing);
 		assert.notEqual(target, preferred);
 		assert.equal(
 			new TextDecoder().decode(files.get(preferred)),
@@ -93,19 +115,13 @@ test("conflict preservation retains edited copies and reuses its own bytes after
 			"losing version",
 		);
 		assert.equal(
-			await preserveLocalConflictCopy(
-				{ ...deps },
-				"note.md",
-				bytes("losing version"),
-			),
+			await preserveLocalConflictCopy({ ...deps }, "note.md", losing),
 			target,
 		);
 		assert.equal(files.size, race ? 3 : 2);
 		if (race) {
 			assert.equal(
-				new TextDecoder().decode(
-					files.get("note_conflict_existing_1.md"),
-				),
+				new TextDecoder().decode(files.get(alternate)),
 				"concurrent creation",
 			);
 		}
@@ -117,6 +133,7 @@ test("guarded local creation preserves a file created while parents are prepared
 	let suppressed = false;
 	const file = Object.assign(new TFile(), { path: "folder/note.md" });
 	const vault = {
+		adapter: { stat: async () => null },
 		getAbstractFileByPath: () => (content ? file : null),
 		getAllLoadedFiles: () => (content ? [file] : []),
 		createFolder: async () => {
@@ -136,6 +153,7 @@ test("guarded local creation preserves a file created while parents are prepared
 	);
 	await assert.rejects(
 		adapter.writeFile("folder/note.md", bytes("remote"), {
+			incomingSha256: await computeSha256(bytes("remote")),
 			expectedSha256: null,
 			beforeWrite: () => {
 				suppressed = true;
@@ -145,6 +163,138 @@ test("guarded local creation preserves a file created while parents are prepared
 	);
 	assert.equal(new TextDecoder().decode(content!), "late local creation");
 	assert.equal(suppressed, false);
+});
+
+test("local update cannot yield between the final observation and dispatch", async () => {
+	const vault = new MemoryVault();
+	const path = "note.md";
+	vault.put(path, bytes("base"));
+	const adapter = new VaultAdapter(
+		{ vault } as unknown as App,
+		DEFAULT_SETTINGS,
+	);
+	let revision = 0;
+	let observations = 0;
+	adapter.setLocalObservationReader(() => {
+		if (++observations === 2) {
+			queueMicrotask(() => {
+				revision++;
+				vault.put(path, bytes("local edit"));
+			});
+		}
+		return revision;
+	});
+	await assert.rejects(
+		adapter.writeFile(path, bytes("remote"), {
+			expectedSha256: await computeSha256(bytes("base")),
+			incomingSha256: await computeSha256(bytes("remote")),
+		}),
+		LocalFileChangedError,
+	);
+	assert.deepEqual(vault.files.get(path), bytes("local edit"));
+});
+
+test("hidden create preserves a competing writer after the final check", async () => {
+	const vault = new MemoryVault();
+	const path = ".prefs/data.bin";
+	const competing = bytes("another writer");
+	const incoming = bytes("cloud");
+	const adapter = new VaultAdapter({ vault } as unknown as App, {
+		...DEFAULT_SETTINGS,
+		deviceId: "race",
+		syncHiddenFiles: true,
+	});
+	vault.getAbstractFileByPath = () => null;
+	// Vault may finish both creations successfully after checking the same absent path.
+	vault.createBinary = async (target, data) => {
+		vault.put(target, competing, false);
+		vault.put(target, data, false);
+	};
+	const copy = vault.adapter.copy;
+	vault.adapter.copy = async (from, to) => {
+		vault.put(to, competing, false);
+		await copy(from, to);
+	};
+	let active = 0;
+	const guard = {
+		expectedSha256: null,
+		incomingSha256: await computeSha256(incoming),
+		beforeWrite: () => {
+			active++;
+			return () => {
+				active--;
+			};
+		},
+	};
+	await assert.rejects(
+		adapter.writeFile(path, incoming, guard),
+		LocalFileChangedError,
+	);
+	assert.deepEqual(await vault.adapter.readBinary(path), competing);
+	assert.equal(active, 0);
+	assert.deepEqual([...vault.files.keys()], [path]);
+
+	vault.adapter.copy = async (from, to) => {
+		await copy(from, to);
+		throw new Error("Lost response");
+	};
+	const other = ".prefs/other.bin";
+	await adapter.writeFile(other, incoming, guard);
+	assert.deepEqual(await vault.adapter.readBinary(other), incoming);
+	assert.equal(active, 0);
+	assert.deepEqual([...vault.files.keys()], [path, other]);
+});
+
+test("hidden creation rejects a replaced incoming file and reclaims only stale parts", async () => {
+	const vault = new MemoryVault();
+	const adapter = new VaultAdapter({ vault } as unknown as App, {
+		...DEFAULT_SETTINGS,
+		deviceId: "owner",
+		syncHiddenFiles: true,
+	});
+	const path = ".prefs/data.bin";
+	const incoming = bytes("target");
+	const incomingSha256 = await computeSha256(incoming);
+	await assert.rejects(
+		adapter.writeFile(path, incoming, {
+			incomingSha256,
+			expectedSha256: null,
+			validateBeforeWrite: async () => {
+				const staged = [...vault.files.keys()].find((p) =>
+					p.endsWith(".part"),
+				)!;
+				vault.put(staged, bytes("replaced"), false);
+			},
+		}),
+	);
+	assert.equal(vault.files.has(path), false);
+	const remove = vault.adapter.remove;
+	vault.adapter.remove = async () => {
+		throw new Error("Busy");
+	};
+	await adapter.writeFile(path, incoming, {
+		incomingSha256,
+		expectedSha256: null,
+	});
+	vault.adapter.remove = remove;
+	const part = [...vault.files.keys()].find((p) => p.endsWith(".part"))!;
+	assert.ok(part);
+	const unknown = part + ".keep";
+	vault.put(unknown, bytes("keep"), false);
+	const recent = part.replace(/[^/]+$/, crypto.randomUUID() + ".part");
+	vault.put(recent, bytes("recent"), false);
+	const stat = vault.adapter.stat;
+	vault.adapter.stat = async (name) => {
+		const result = await stat(name);
+		return name === recent && result
+			? { ...result, mtime: Date.now() }
+			: result;
+	};
+	assert.deepEqual(await adapter.listSyncablePaths(), [path]);
+	assert.equal(await adapter.cleanupIncomingFiles(() => {}), 1);
+	assert.deepEqual(vault.files.get(recent), bytes("recent"));
+	assert.deepEqual(vault.files.get(unknown), bytes("keep"));
+	assert.deepEqual(vault.files.get(path), incoming);
 });
 
 test("local delete retains edits made during protective backup and its durable action", async () => {
@@ -488,6 +638,7 @@ test("guarded local update does not recreate a file deleted during identity veri
 	);
 	await assert.rejects(
 		adapter.writeFile("note.md", bytes("remote"), {
+			incomingSha256: await computeSha256(bytes("remote")),
 			expectedSha256,
 			beforeWrite: () =>
 				assert.fail("Rejected write must not suppress watcher events"),

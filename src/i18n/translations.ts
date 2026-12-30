@@ -13,6 +13,13 @@ export const translations: Record<Language, Record<string, string>> = {
 	be,
 	uz,
 	en: {
+		"uploads.waiting":
+			"Disk has not confirmed {count} uploads. Sending and replacing files is paused.",
+		"uploads.ready": "Upload check complete. You can start sync.",
+		"uploads.receive": "Get new files",
+		"uploads.received": "New files received — {count}.",
+		"failure.reason.local-folder-blocks-file":
+			"A local folder occupies the file path. Check its contents and move it to receive the file.",
 		"settings.auth_method": "Sign-in method",
 		"settings.auth_oauth": "Sign in with Yandex",
 		"settings.auth_manual": "Manual token (advanced)",
@@ -148,14 +155,14 @@ export const translations: Record<Language, Record<string, string>> = {
 		"force.preserved_local":
 			"Local .backup and this sync plugin are kept. Restart Obsidian afterwards.",
 		"force.filters_applied":
-			"Uses your include/exclude filters and the Obsidian configuration setting. Excluded and protected files are kept.",
+			"Uses your include/exclude filters and the hidden files setting. Excluded and protected files are kept.",
 		"force.optional_archive": "Create an archive before replacement",
 		"force.replace_remote": "Replace on Disk",
 		"force.replace_local": "Replace locally",
 		"force.archive_retry_inline":
 			"The archive could not be created. Retry, turn off the archive option, or cancel. Replacement has not started.",
 		"force.partial_result":
-			"Replacement partially completed: {successful} actions completed, {failed} errors. Ordinary sync will retry unfinished actions.",
+			"Replacement partially completed: {successful} actions completed, {failed} errors.",
 		"force.not_started": "Replacement has not started.",
 		"force.legacy_recovery":
 			"An old scoped Force operation is unfinished. Confirm a new full Force replacement to reset it.",
@@ -178,6 +185,18 @@ export const translations: Record<Language, Record<string, string>> = {
 		"force.recovery_title": "Unfinished Force sync",
 		"force.recovery_choice":
 			"Continue the saved direction, encryption mode and backup choice, or confirm a new replacement separately. Cancel keeps recovery unchanged.",
+		"force.check_again": "Check again",
+		"force.remaining": "{direction}. Remaining actions: {count}.",
+		"force.selection_changed":
+			"The file selection changed. Restore the previous filters and hidden file setting, or prepare a new replacement.",
+		"force.restore": "Restore filters",
+		"force.restore_confirm":
+			"Restore the filters and hidden files setting saved for this replacement? Sync will check whether it can continue.",
+		"force.retire": "Check for a newer replacement",
+		"force.retire_confirm":
+			"If another replacement has finished, clear only this local task and start normal sync. Local edits and queued changes will be kept. Continue?",
+		"failure.reason.upload-pending":
+			"Disk has not confirmed the upload. Start sync again to check the file.",
 		"force.recovery_pending":
 			"Force recovery is unfinished. Continue the saved operation or confirm a new replacement before normal synchronization.",
 		"force.empty_source":
@@ -460,16 +479,46 @@ export const translations: Record<Language, Record<string, string>> = {
 		"settings.max_concurrency_desc":
 			"Concurrent file operations and independent metadata reads during ordinary sync (1-40, default 20). Higher values increase API load",
 		"settings.file_filters_section": "File filters",
-		"settings.sync_config_folder": "Sync config folder",
-		"settings.sync_config_folder_desc":
-			"Include Obsidian settings, themes and plugins in sync",
+		"notice.hidden_encryption_late":
+			"An excluded hidden file arrived under the previous key. Cleanup paused. Keep this device connected and secure the original file outside the sync folder before retrying.",
+		"notice.hidden_encryption_excluded":
+			"Encrypted hidden files are excluded. Enable hidden file sync and include them in your filters before changing or disabling encryption.",
+		"notice.conflict_filtered":
+			"Sync filters exclude every conflict copy name. Allow a copy before retrying.",
+		"settings.sync_hidden": "Sync other hidden files and folders",
+		"settings.sync_hidden_desc":
+			"Includes names starting with a dot and the Obsidian settings folder. Exclusions always win. Turning this off keeps existing copies.",
+		"settings.hidden_apply_before":
+			"Your edited patterns will apply before hidden file sync starts.",
+		"settings.patterns_unsaved": "Unapplied changes",
+		"settings.hidden_pattern_title": "Hidden paths in saved patterns",
+		"settings.hidden_pattern_warning":
+			"Your saved patterns can now sync hidden folders and their contents even when the switch is off. They may contain private data or plugin code. Exclusions still apply. You can change this choice later in File filters.",
+		"settings.hidden_pattern_keep": "Keep previous rules",
+		"settings.hidden_pattern_apply": "Use new rules",
+		"settings.hidden_pattern_legacy":
+			"Previous rules still apply. To let patterns like {pattern} select hidden paths independently of the switch, use the new rules.",
+		"settings.hidden_pattern_draft":
+			"After saving, {pattern} will apply even with the switch off.",
+		"settings.hidden_pattern_active":
+			"{pattern} applies even with the switch off.",
+		"settings.hidden_pattern_broad":
+			"This selection includes all hidden folders at the vault root unless excluded.",
+		"settings.hidden_migration":
+			"Settings sync is paused on this device. To resume, confirm that you want to sync hidden files and folders throughout the vault.",
+		"settings.hidden_warning":
+			"Hidden folders can contain private data and third-party plugin code. Only sync trusted vaults. To exclude files, add patterns such as .git/** or {configDir}/workspace.json before enabling. Some changes require restarting Obsidian.",
+		"settings.hidden_enable": "Enable hidden file sync",
+		"settings.hidden_decline": "Keep off",
+		"settings.patterns_apply_hint":
+			"Patterns apply when you change the switch below, sync manually here or leave this tab.",
 		"settings.include_patterns": "Include patterns",
 		"settings.include_patterns_desc":
-			"Glob patterns for files to sync (one per line)",
+			"One pattern per line. ** follows the switch. To add a hidden folder and its contents, enter its path on a separate line.",
 		"settings.include_patterns_placeholder": "**/*",
 		"settings.exclude_patterns": "Exclude patterns",
 		"settings.exclude_patterns_desc":
-			"Glob patterns for files to exclude from sync (one per line)",
+			"One path or pattern per line, relative to the vault root. To skip a folder and its contents, use .git/**, for example.",
 		"settings.exclude_patterns_placeholder": "workspace*",
 		"settings.logging_section": "Logging",
 		"settings.enable_debug_logging": "Enable debug logging",
@@ -632,6 +681,13 @@ export const translations: Record<Language, Record<string, string>> = {
 			"Force sync completed! ({successful} operations)",
 	},
 	ru: {
+		"uploads.waiting":
+			"Диск не подтвердил загрузки — {count}. Отправка и замена файлов приостановлены.",
+		"uploads.ready": "Проверка завершена. Можно запустить синхронизацию.",
+		"uploads.receive": "Получить новые файлы",
+		"uploads.received": "Получено новых файлов — {count}.",
+		"failure.reason.local-folder-blocks-file":
+			"Путь к файлу занят локальной папкой. Проверьте содержимое папки и переместите её, чтобы принять файл.",
 		"settings.auth_method": "Способ авторизации",
 		"settings.auth_oauth": "Войти через Яндекс",
 		"settings.auth_manual": "Войти через свое приложение и токен",
@@ -766,14 +822,14 @@ export const translations: Record<Language, Record<string, string>> = {
 		"force.preserved_local":
 			"Папка .backup и этот плагин сохранятся. После замены перезапустите Obsidian.",
 		"force.filters_applied":
-			"Учитываются включения, исключения и настройка синхронизации конфигурации Obsidian. Исключённые и защищённые файлы сохраняются.",
+			"Учитываются включения, исключения и настройка синхронизации скрытых файлов. Исключённые и защищённые файлы сохраняются.",
 		"force.optional_archive": "Создать архив перед заменой",
 		"force.replace_remote": "Заменить на Диске",
 		"force.replace_local": "Заменить локально",
 		"force.archive_retry_inline":
 			"Архив не создан. Повторите попытку, отключите архив или отмените. Замена не начата.",
 		"force.partial_result":
-			"Замена выполнена частично: завершено действий — {successful}, ошибок — {failed}. Обычный sync повторит оставшиеся действия.",
+			"Замена выполнена частично: завершено действий — {successful}, ошибок — {failed}.",
 		"force.not_started": "Замена не начата.",
 		"force.legacy_recovery":
 			"Осталась старая ограниченная операция Force. Подтвердите новую полную замену, чтобы сбросить её.",
@@ -796,6 +852,18 @@ export const translations: Record<Language, Record<string, string>> = {
 		"force.recovery_title": "Незавершённый Force sync",
 		"force.recovery_choice":
 			"Продолжить сохранённое направление, режим шифрования и выбор архива либо отдельно подтвердить новую замену. Отмена сохраняет recovery.",
+		"force.check_again": "Проверить ещё раз",
+		"force.remaining": "{direction}. Осталось действий — {count}.",
+		"force.selection_changed":
+			"Отбор файлов изменился. Верните прежние фильтры и настройку скрытых файлов или подготовьте новую замену.",
+		"force.restore": "Вернуть прежний отбор",
+		"force.restore_confirm":
+			"Вернуть фильтры и настройку скрытых файлов, сохранённые при запуске замены? Плагин проверит, можно ли её продолжить.",
+		"force.retire": "Проверить новую замену",
+		"force.retire_confirm":
+			"Если другое устройство завершило замену, снять эту задачу и запустить обычную синхронизацию? Локальные правки и очередь сохранятся.",
+		"failure.reason.upload-pending":
+			"Диск не подтвердил загрузку. Запустите синхронизацию ещё раз для проверки файла.",
 		"force.recovery_pending":
 			"Восстановление Force не завершено. Продолжите сохранённую операцию или подтвердите новую замену перед обычной синхронизацией.",
 		"force.empty_source":
@@ -1084,16 +1152,47 @@ export const translations: Record<Language, Record<string, string>> = {
 		"settings.max_concurrency_desc":
 			"Параллельные файловые операции и независимые чтения метаданных обычной синхронизации (1-40, по умолчанию 20). Больше — выше нагрузка на API",
 		"settings.file_filters_section": "Фильтры файлов",
-		"settings.sync_config_folder": "Синхронизировать папку настроек",
-		"settings.sync_config_folder_desc":
-			"Включить настройки Obsidian, темы и плагины в синхронизацию",
+		"notice.hidden_encryption_late":
+			"Скрытый файл вне фильтров пришёл со старым ключом. Очистка приостановлена. Сохраните исходный файл за пределами папки синхронизации и повторите на этом устройстве.",
+		"notice.hidden_encryption_excluded":
+			"Зашифрованные скрытые файлы исключены. Перед сменой пароля или отключением шифрования включите синхронизацию скрытых файлов и разрешите их в фильтрах.",
+		"notice.conflict_filtered":
+			"Фильтры запрещают все имена конфликтной копии. Разрешите создание копии и повторите синхронизацию.",
+		"settings.sync_hidden":
+			"Синхронизировать остальные скрытые файлы и папки",
+		"settings.sync_hidden_desc":
+			"Файлы и папки с точкой в начале имени, включая настройки Obsidian. Исключения действуют всегда. При отключении копии сохранятся.",
+		"settings.hidden_apply_before":
+			"Перед включением синхронизации плагин применит изменённые паттерны.",
+		"settings.patterns_unsaved": "Есть неприменённые изменения",
+		"settings.hidden_pattern_title": "Скрытые пути в сохранённых паттернах",
+		"settings.hidden_pattern_warning":
+			"По новым правилам сохранённые паттерны могут включить скрытые папки со всем содержимым даже при выключенном переключателе. В них могут быть личные данные и код плагинов. Исключения действуют всегда. Изменить выбор можно в разделе «Фильтры файлов».",
+		"settings.hidden_pattern_keep": "Оставить прежние правила",
+		"settings.hidden_pattern_apply": "Применить новые правила",
+		"settings.hidden_pattern_legacy":
+			"Действуют прежние правила. Чтобы паттерны вроде «{pattern}» включали скрытые пути независимо от переключателя, примените новые правила.",
+		"settings.hidden_pattern_draft":
+			"После сохранения «{pattern}» будет действовать даже при выключенном переключателе.",
+		"settings.hidden_pattern_active":
+			"«{pattern}» действует даже при выключенном переключателе.",
+		"settings.hidden_pattern_broad":
+			"Выбраны все скрытые папки в корне хранилища, кроме исключённых.",
+		"settings.hidden_migration":
+			"Синхронизация настроек на этом устройстве приостановлена. Чтобы возобновить её, подтвердите синхронизацию скрытых файлов и папок во всём хранилище.",
+		"settings.hidden_warning":
+			"В скрытых папках могут быть личные данные и код сторонних плагинов. Синхронизируйте только доверенные хранилища. До включения можно добавить исключения, например .git/** или {configDir}/workspace.json. Для применения некоторых настроек потребуется перезапуск Obsidian.",
+		"settings.hidden_enable": "Включить синхронизацию скрытых файлов",
+		"settings.hidden_decline": "Оставить выключенной",
+		"settings.patterns_apply_hint":
+			"Паттерны применятся при переключении скрытых файлов, запуске синхронизации из этой вкладки или выходе из неё.",
 		"settings.include_patterns": "Паттерны включения",
 		"settings.include_patterns_desc":
-			"Glob паттерны для синхронизируемых файлов (по одному на строку)",
+			"Один паттерн на строку. Чтобы добавить скрытую папку к обычным файлам, оставьте ** и укажите путь к папке на новой строке.",
 		"settings.include_patterns_placeholder": "**/*",
 		"settings.exclude_patterns": "Паттерны исключения",
 		"settings.exclude_patterns_desc":
-			"Glob паттерны для исключения файлов из синхронизации (по одному на строку)",
+			"По одному пути или паттерну на строку от корня хранилища. Например, .git/** исключает папку .git со всем содержимым.",
 		"settings.exclude_patterns_placeholder": "workspace*",
 		"settings.logging_section": "Логирование",
 		"settings.enable_debug_logging": "Включить отладочное логирование",

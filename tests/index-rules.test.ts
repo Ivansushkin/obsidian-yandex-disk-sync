@@ -6,7 +6,7 @@ import {
 	classifyFileMutation,
 	classifyIndexFormat,
 	canApplyDestructiveFolderMutation,
-	collectFolderDeleteTargets,
+	selectFolderDeleteTargets,
 	findFolderTombstone,
 	isStableLockStale,
 	mergeFileMutation,
@@ -78,10 +78,17 @@ test("folder delete planning skips history, siblings and folder roots at any dep
 			...unrelated.map((path) => [path, file(path)] as const),
 		]);
 		assert.deepEqual(
-			collectFolderDeleteTargets(files, folder),
+			selectFolderDeleteTargets(
+				files,
+				folder,
+				new Set(Object.keys(files)),
+				() => true,
+			),
 			{
 				knownDescendants: live.length + deleted.length,
-				livePaths: live,
+				liveTargets: live.length,
+				selected: live,
+				mixed: false,
 				historicalTombstonesSkipped: deleted.length,
 			},
 			label,

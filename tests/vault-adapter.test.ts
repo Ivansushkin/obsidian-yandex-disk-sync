@@ -24,6 +24,7 @@ class FakeHiddenDataAdapter {
 	systemTrashAvailable = true;
 	raceDirectory: string | null = null;
 	private raced = false;
+	corrupt = false;
 
 	async exists(path: string): Promise<boolean> {
 		return this.files.has(path) || this.directories.has(path);
@@ -45,7 +46,12 @@ class FakeHiddenDataAdapter {
 		if (this.failWrite) {
 			throw new Error("write failed");
 		}
-		this.files.set(path, content.slice(0));
+		this.files.set(
+			path,
+			this.corrupt
+				? new ArrayBuffer(content.byteLength)
+				: content.slice(0),
+		);
 	}
 
 	async readBinary(path: string): Promise<ArrayBuffer> {
@@ -86,6 +92,9 @@ class FakeHiddenDataAdapter {
 		};
 	}
 
+	async remove(path: string) {
+		this.files.delete(path);
+	}
 	async trashSystem(path: string): Promise<boolean> {
 		if (!this.systemTrashAvailable) {
 			return false;
@@ -161,6 +170,7 @@ test("backup directory creation tolerates a concurrent mkdir", async () => {
 
 test("backup rejects failed writes and failed verification", async () => {
 	for (const [flag, error] of [
+		["corrupt", /could not be verified/],
 		["failWrite", /write failed/],
 		["failStatVerification", /could not be verified/],
 	] as const) {
@@ -256,7 +266,7 @@ test("failed mandatory backup prevents a local overwrite", async () => {
 	let written = false;
 	const engine = downloadEngine(
 		{
-			fileExists: () => true,
+			fileExists: async () => true,
 			readFile: async () => new TextEncoder().encode("local").buffer,
 			backupOverwrittenFile: async () => {
 				throw new Error("backup unavailable");
@@ -282,7 +292,7 @@ test("download preserves local changes during remote I/O and protective backup",
 			const remote = encode("remote");
 			const stored = service ? await service.encrypt(remote) : remote;
 			const vault = {
-				fileExists: () => local !== null,
+				fileExists: async () => local !== null,
 				readFile: async () => local!,
 				writeFile: async () => {
 					assert.fail("stale download wrote local bytes");

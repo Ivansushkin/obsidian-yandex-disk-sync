@@ -7,7 +7,10 @@ import {
 	joinPath,
 } from "../../utils/path-utils";
 import { runWithConcurrencySettled } from "../../utils/semaphore";
-import { isReplacementPath } from "../../crypto/replacement";
+import {
+	canResumeSelection,
+	isReplacementPath,
+} from "../../crypto/replacement";
 import { LocalFileChangedError } from "../../api/vault-adapter";
 import { getRecordValue, protectRecord } from "../../utils/record-utils";
 import { sameIndexValue } from "../canonical/transaction-rules";
@@ -71,7 +74,10 @@ export async function receiveEncryptionReplacement(
 		await deps.indexSaveCallback?.();
 	}
 	if (
-		!sameIndexValue(progress.scope, index.getEncryptionReplacementScope())
+		!canResumeSelection(
+			progress.scope,
+			index.getEncryptionReplacementScope(),
+		)
 	) {
 		throw new Error(
 			"Local replacement receipt no longer matches its scope",
@@ -98,7 +104,7 @@ export async function receiveEncryptionReplacement(
 		getRecordValue(progress.initial, path) ??
 		null;
 	const assertUnchanged = async (path: string) => {
-		const actual = deps.fileOperations.vaultAdapter.fileExists(path)
+		const actual = (await deps.fileOperations.vaultAdapter.fileExists(path))
 			? await computeSha256(
 					await deps.fileOperations.vaultAdapter.readFile(path),
 				)
@@ -144,7 +150,7 @@ export async function receiveEncryptionReplacement(
 						const copy = await preserveLocalConflictCopy(
 							deps.syncReconciliation,
 							alias,
-							content,
+							{ content, sha256: hash },
 						);
 						if (
 							!selected(copy) ||
@@ -225,10 +231,7 @@ export async function receiveEncryptionReplacement(
 					await deps.yandexClient.downloadStableLogicalFile(
 						joinPath(deps.settings.remotePath, path),
 					);
-				if (
-					!snapshot ||
-					(await computeSha256(snapshot.content)) !== file.sha256
-				) {
+				if (!snapshot || snapshot.sha256 !== file.sha256) {
 					throw new Error(
 						"Authoritative reception found unverified target bytes",
 					);
@@ -242,6 +245,7 @@ export async function receiveEncryptionReplacement(
 						path,
 						snapshot.content,
 						{
+							incomingSha256: file.sha256,
 							expectedSha256: expectedHash(path),
 							validateBeforeWrite: assertAuthority,
 							beforeWrite: () =>
@@ -281,18 +285,22 @@ export async function receiveEncryptionReplacement(
 				(!canonical.files[path] || canonical.files[path].deleted)
 			) {
 				try {
-					await deps.fileOperations.vaultAdapter.deleteForcePath(
+					const adapter = deps.fileOperations.vaultAdapter;
+					const assertObserved = adapter.captureLocalObservation([
 						path,
-						async () => {
-							await assertAuthority();
-							await assertUnchanged(path);
-						},
-						() =>
-							deps.fileOperations.expectWatcherEvent(
-								path,
-								"delete",
-							),
+					]);
+					await assertAuthority();
+					await assertUnchanged(path);
+					assertObserved();
+					const release = deps.fileOperations.expectWatcherEvent(
+						path,
+						"delete",
 					);
+					try {
+						await adapter.deleteFile(path);
+					} finally {
+						release?.();
+					}
 				} catch (error) {
 					if (error instanceof LocalFileChangedError) {
 						continue;
@@ -358,8 +366,13 @@ async function prepareReceptionStructure(
 	const prepared = new Set<string>();
 	const inside = (path: string, root: string) =>
 		path === root || path.startsWith(`${root}/`);
-	const ownerScope = deps.indexManager.getRemoteIndex().epochAdoption!.scope;
-	const localScope = deps.indexManager.getEncryptionReplacementScope();
+	// Clearing includes on a current scope would also drop its explicit hidden directory grants.
+	const directoryScopes = [
+		deps.indexManager.getRemoteIndex().epochAdoption!.scope,
+		deps.indexManager.getEncryptionReplacementScope(),
+	].map((scope) =>
+		scope.hiddenPatternMode ? scope : { ...scope, syncPatterns: [] },
+	);
 	for (const entry of candidates) {
 		if (removed.some((root) => inside(entry.path, root))) {
 			continue;
@@ -385,14 +398,9 @@ async function prepareReceptionStructure(
 						current.directories.some(
 							(path) =>
 								inside(path, entry.path) &&
-								(!isReplacementPath(path, {
-									...ownerScope,
-									syncPatterns: [],
-								}) ||
-									!isReplacementPath(path, {
-										...localScope,
-										syncPatterns: [],
-									})),
+								directoryScopes.some(
+									(scope) => !isReplacementPath(path, scope),
+								),
 						)
 					: !selected(entry.path)
 			) {
@@ -410,10 +418,7 @@ async function prepareReceptionStructure(
 			const snapshot = await deps.yandexClient.downloadStableLogicalFile(
 				joinPath(deps.settings.remotePath, path),
 			);
-			if (
-				!snapshot ||
-				(await computeSha256(snapshot.content)) !== file.sha256
-			) {
+			if (!snapshot || snapshot.sha256 !== file.sha256) {
 				throw new Error("Structural reception target is unverified");
 			}
 			prepared.add(path);

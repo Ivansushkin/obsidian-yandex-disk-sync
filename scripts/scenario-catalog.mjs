@@ -18,6 +18,7 @@ export function parseScenarioRows(markdown) {
 			{
 				id: cells[1],
 				priority: cells[2],
+				condition: cells[3] ?? "",
 				expected: cells[4] ?? "",
 				evidence: cells.at(-2) ?? "",
 				line: index + 1,
@@ -66,7 +67,7 @@ export function parseScenarioEvidence(value) {
 			continue;
 		}
 		const manual = fragment.match(
-			/^manual:\s*`(TC-(?:[A-Z]+-)*\d+)`(?:\s*\([^()]+\))?$/,
+			/^manual:\s*`(TC-(?:[A-Z][A-Z0-9]*-)*\d+)`(?:\s*\([^()]+\))?$/,
 		);
 		if (manual) {
 			manualCases.push(manual[1]);
@@ -305,12 +306,17 @@ export function collectNodeTestNames(sources) {
 }
 
 /** Collect smoke cases and the scenario IDs declared by each case. */
-function collectManualCaseCoverage(markdown) {
+function collectManualCaseCoverage(markdown, errors) {
 	const headings = [
-		...markdown.matchAll(/^## (TC-(?:[A-Z]+-)*\d+)(?=[.:\s—])/gm),
+		...markdown.matchAll(/^## (TC-(?:[A-Z][A-Z0-9]*-)*\d+)(?=[.:\s—])/gm),
 	];
+	const seen = new Set();
 	return new Map(
 		headings.map((heading, index) => {
+			if (seen.has(heading[1])) {
+				errors.push(`duplicate manual case ${heading[1]}`);
+			}
+			seen.add(heading[1]);
 			const start = heading.index ?? 0;
 			const end = headings[index + 1]?.index ?? markdown.length;
 			const section = markdown.slice(start, end);
@@ -344,7 +350,8 @@ function collectManualCaseCoverage(markdown) {
 					covered.add(prefix + String(n).padStart(start.length, "0"));
 				}
 			}
-			return [heading[1], covered];
+			const line = markdown.slice(0, start).split("\n").length;
+			return [heading[1], { covered, line }];
 		}),
 	);
 }
@@ -354,18 +361,48 @@ export function validateScenarioCatalog(
 	markdown,
 	testSources,
 	smokeTests,
+	scripts,
+) {
+	return analyzeScenarioCatalog(markdown, testSources, smokeTests, scripts)
+		.errors;
+}
+
+/** Index test files and manual coverage once for both validation and lookup. */
+export function analyzeScenarioCatalog(
+	markdown,
+	testSources,
+	smokeTests,
 	diagnosticScripts = {},
 ) {
 	const rows = parseScenarioRows(markdown);
-	const testNames = collectNodeTestNames(testSources);
-	const manualCoverage = collectManualCaseCoverage(smokeTests);
+	const owners = new Map();
+	for (const [file, source] of testSources.entries()) {
+		for (const name of collectNodeTestNames([source])) {
+			const files = owners.get(name) ?? [];
+			files.push(file);
+			owners.set(name, files);
+		}
+	}
 	const seen = new Set();
 	const errors = [];
+	const manualCoverage = collectManualCaseCoverage(smokeTests, errors);
 	const rowLines = markdown.split("\n");
 	for (const [index, line] of rowLines.entries()) {
 		const cells = line.split("|").map((cell) => cell.trim());
+		if (!line.startsWith("|")) {
+			continue;
+		}
+		if (SCENARIO_ID.test(cells[1]) && !cells[1].startsWith("INV-")) {
+			if (!PRIORITIES.has(cells[2])) {
+				errors.push(`${cells[1]}: invalid priority ${cells[2]}`);
+			}
+			if (cells.length !== 7 || cells.at(-1) || !cells[3] || !cells[4]) {
+				errors.push(
+					`${cells[1]}: expected five columns with a condition and outcome`,
+				);
+			}
+		}
 		if (
-			line.startsWith("|") &&
 			PRIORITIES.has(cells[2]) &&
 			/^[A-Za-z][A-Za-z0-9-]*$/.test(cells[1] ?? "") &&
 			!SCENARIO_ID.test(cells[1])
@@ -403,12 +440,12 @@ export function validateScenarioCatalog(
 			errors.push(`${row.id}: invalid evidence fragment ${fragment}`);
 		}
 		for (const name of evidence.autoNames) {
-			if (!testNames.has(name)) {
+			if (!owners.has(name)) {
 				errors.push(`${row.id}: missing executable test ${name}`);
 			}
 		}
 		for (const manualCase of evidence.manualCases) {
-			const coveredScenarios = manualCoverage.get(manualCase);
+			const coveredScenarios = manualCoverage.get(manualCase)?.covered;
 			if (!coveredScenarios) {
 				errors.push(`${row.id}: missing manual case ${manualCase}`);
 			} else if (!coveredScenarios.has(row.id)) {
@@ -429,13 +466,13 @@ export function validateScenarioCatalog(
 			);
 		}
 	}
-	for (const [manualCase, coveredScenarios] of manualCoverage) {
+	for (const [manualCase, { covered: coveredScenarios }] of manualCoverage) {
 		for (const id of coveredScenarios) {
 			if (!seen.has(id)) {
 				errors.push(`${manualCase}: unknown scenario ${id}`);
 			}
 		}
 	}
-	return errors;
+	return { errors, rows, manual: manualCoverage, owners };
 }
 import ts from "typescript";

@@ -1,9 +1,11 @@
+import { UploadJournal } from "../src/sync/local/pending-uploads";
 import { computeSha256 } from "../src/utils/hash-utils";
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import {
 	applyForceReplacement,
 	confirmForceReplacementPlan,
+	confirmForceSuccessor,
 	prepareForceReplacement,
 	resumeForceReplacement,
 } from "../src/sync/workflows/force-replacement";
@@ -16,6 +18,7 @@ import {
 	codecFor,
 	managedDevices,
 	MemoryDisk,
+	runConfirmedForce,
 	seedForceEncryption,
 	type SavedDevice,
 } from "./helpers/sync-flow";
@@ -308,12 +311,13 @@ for (const encrypted of [false, true]) {
 				dependencies(),
 				checkpoint,
 			);
-			await applyForceReplacement(
+			const outcome = await applyForceReplacement(
 				dependencies(),
 				resumed,
 				"without-backup",
 			);
 			assert.equal(resumed.recovery.id, plan.recovery.id);
+			assert.ok(outcome.completed);
 			assert.equal(current.index.getObservedEpoch(), plan.recovery.epoch);
 			assert.equal(saved, null);
 			current.assertLocal("note.md", "durable source");
@@ -327,6 +331,7 @@ for (const encrypted of [false, true]) {
 		const disk = new MemoryDisk();
 		const make = managedDevices(context);
 		const owner = make(disk, "replacement-owner", null);
+		owner.settings.syncHiddenFiles = true;
 		owner.settings.enableEncryption = encrypted;
 		owner.settings.encryptionPassword = encrypted ? "first-password" : null;
 		owner.vault.put("shape/old.md", bytes("old destination"));
@@ -352,9 +357,11 @@ for (const encrypted of [false, true]) {
 		assert.ok(seed);
 		await applyForceReplacement(dependencies(), seed, "without-backup");
 		const offline = make(disk, "offline-device", seed.codec);
+		// The offline device never received the obsolete directory. Its replacement is a new file.
+		offline.settings.excludePatterns = ["shape/**"];
 		await offline.full();
 		offline.vault.put("offline.md", bytes("offline bytes"));
-		owner.vault.remove("shape/old.md");
+		owner.vault.remove("shape");
 		owner.vault.put("shape", bytes("file replaces folder"));
 		owner.vault.put("note.md", bytes("selected source"));
 		owner.index.enqueueMutation("put", "obsolete.md", {
@@ -450,6 +457,7 @@ for (const encrypted of [false, true]) {
 		const disk = new MemoryDisk();
 		const make = managedDevices(context);
 		const owner = make(disk, "source-owner", null);
+		owner.settings.syncHiddenFiles = true;
 		owner.settings.enableEncryption = encrypted;
 		owner.settings.encryptionPassword = encrypted
 			? "source-password"
@@ -490,6 +498,7 @@ for (const encrypted of [false, true]) {
 		disk.files.set("vault/.trash/raw.md", bytes("raw trash"));
 		await seedRemote();
 		const receiving = make(disk, "new-installation", null);
+		receiving.settings.syncHiddenFiles = true;
 		receiving.vault.put("shape/old.md", bytes("old local destination"));
 		receiving.vault.put("extra.md", bytes("discard me"));
 		receiving.vault.put("mixed/.hidden", bytes("hidden"));
@@ -506,13 +515,12 @@ for (const encrypted of [false, true]) {
 			}
 			await trashFile(entry);
 		};
-		const old = new Set(receiving.vault.files.values());
+		// Selected destination files now need a content proof for safe retry.
 		const read = receiving.adapter.readFile.bind(receiving.adapter);
+		const hashed = new Set<string>();
 		receiving.adapter.readFile = async (path) => {
-			if (old.has(receiving.vault.files.get(path)!)) {
-				throw new Error(
-					"Force read old local bytes without an archive",
-				);
+			if (receiving.vault.files.has(path)) {
+				hashed.add(path);
 			}
 			return await read(path);
 		};
@@ -544,13 +552,16 @@ for (const encrypted of [false, true]) {
 		receiving.assertLocal("mixed/.hidden", "hidden");
 		receiving.assertLocal("mixed/visible.md");
 		receiving.assertLocal(".trash/extra.md", "discard me");
+		assert.ok(hashed.has("extra.md"));
+		assert.equal(hashed.has("mixed/.hidden"), false);
+		receiving.adapter.readFile = read;
 		await receiving.full();
 		receiving.start();
 		receiving.vault.put(".trash/realtime.md", bytes("do not upload"));
 		await receiving.drain();
 		assert.deepEqual(
 			Object.keys((await receiving.canonical()).files).sort(),
-			["project/.trash/ordinary.md", "shape"],
+			["mixed/.hidden", "project/.trash/ordinary.md", "shape"],
 		);
 		assert.deepEqual(disk.files.get(trash), preserved);
 		assert.deepEqual(
@@ -852,6 +863,109 @@ test("Force source manifest controls decoding and password retry without changin
 	target.assertLocal("local.md", "keep local");
 });
 
+test("Force adoption removes stale local files without publishing a deletion against a recreation", async (context) => {
+	const disk = new MemoryDisk();
+	const make = managedDevices(context);
+	const owner = make(disk, "owner", null);
+	const peer = make(disk, "peer", null);
+	const path = "src/note.md";
+	owner.vault.put(path, bytes("old"));
+	await owner.full();
+	await peer.full();
+	owner.vault.remove(path);
+	assert.equal((await runConfirmedForce(owner, "from_local")).success, true);
+	const published = await owner.canonical();
+	assert.equal((await peer.full()).epochAdopted, true);
+	peer.assertLocal(path);
+	assert.deepEqual(await peer.canonical(), published);
+	owner.vault.put(path, bytes("new"));
+	await owner.full();
+	await peer.full();
+	await peer.assertSettled({ [path]: "new" });
+	owner.assertLocal(path, "new");
+});
+
+test("Force adoption replans a saved local removal before touching a late edit", async (context) => {
+	const disk = new MemoryDisk();
+	const make = managedDevices(context);
+	const owner = make(disk, "owner", null);
+	const path = "note.md";
+	owner.vault.put(path, bytes("old"));
+	await owner.full();
+	let interrupted: SavedDevice | undefined;
+	const peer = make(disk, "peer", null, undefined, undefined, {}, (state) => {
+		if (
+			!interrupted &&
+			state.pendingPhysicalActions.some(
+				(action) => action.origin === "force-reset",
+			)
+		) {
+			interrupted = state;
+			peer.vault.put(path, bytes("late"), false);
+		}
+	});
+	await peer.full();
+	owner.vault.remove(path);
+	assert.equal((await runConfirmedForce(owner, "from_local")).success, true);
+	const published = await owner.canonical();
+	assert.equal((await peer.engine.fullSync()).success, false);
+	assert.ok(interrupted);
+	peer.assertLocal(path, "late");
+	const restarted = make(disk, "peer", null, peer.vault, interrupted);
+	assert.equal(
+		restarted.index.getPendingPhysicalAction("delete-local", path)?.origin,
+		"force-reset",
+	);
+	const result = await restarted.engine.fullSync({
+		epochAdoption: { epoch: published.epoch, decision: "preserve" },
+	});
+	assert.equal(result.success, true);
+	await restarted.assertSettled({ [path]: "late" });
+	await owner.full();
+	owner.assertLocal(path, "late");
+});
+
+test("Force preserves the destination when a selected source disappears or the local listing omits it", async (context) => {
+	const make = managedDevices(context);
+	for (const scenario of ["from_local", "from_remote", "omitted"] as const) {
+		const disk = new MemoryDisk();
+		const owner = make(disk, "source-loss", null);
+		owner.vault.put("src/one.md", bytes("original"));
+		await owner.full();
+		const deps = {
+			...owner,
+			persist: async () => {},
+			password: async () => null,
+		};
+		const direction = scenario === "from_remote" ? scenario : "from_local";
+		const plan = await prepareForceReplacement(deps, direction);
+		assert.ok(plan);
+		confirmForceReplacementPlan(plan);
+		if (scenario === "omitted") {
+			const list = owner.vault.adapter.list;
+			owner.vault.adapter.list = async (path) => {
+				const entries = await list(path);
+				return path === "src" ? { ...entries, files: [] } : entries;
+			};
+			await assert.rejects(prepareForceReplacement(deps, direction), {
+				name: "ForceSourceChangedError",
+			});
+		} else if (scenario === "from_local") {
+			owner.vault.remove("src/one.md");
+		} else {
+			disk.files.delete("vault/src/one.md");
+		}
+		const before = structuredClone([disk.files, owner.vault.files]);
+		await assert.rejects(
+			applyForceReplacement(deps, plan, "without-backup"),
+			{
+				name: "ForceSourceChangedError",
+			},
+		);
+		assert.deepEqual([disk.files, owner.vault.files], before);
+	}
+});
+
 test("Force refuses an unreadable local source before preparation and after confirmation", async (context) => {
 	const make = managedDevices(context);
 	for (const boundary of ["prepare", "apply"] as const) {
@@ -960,7 +1074,7 @@ test("Force resumes final publication without replaying replacement after a sour
 async function interruptForceFinalization(
 	context: TestContext,
 	encrypted: boolean,
-	boundary: "receipt" | "clear",
+	boundary: "dispatch" | "receipt" | "clear",
 ) {
 	const make = managedDevices(context);
 	const disk = new MemoryDisk();
@@ -980,9 +1094,13 @@ async function interruptForceFinalization(
 	const savedReceipts: string[] = [];
 	let maintenance: ArrayBuffer | undefined;
 	const persist = async (state: ForceRecovery | null) => {
+		if (boundary === "dispatch" && interrupted) {
+			throw new Error("Process stopped");
+		}
 		if (
 			!interrupted &&
-			(boundary === "receipt" ? state?.completion : state === null)
+			((boundary === "receipt" && state?.completion) ||
+				(boundary === "clear" && state === null))
 		) {
 			interrupted = true;
 			throw new Error("completion storage failure");
@@ -999,7 +1117,9 @@ async function interruptForceFinalization(
 			settings: structuredClone(owner.settings),
 		};
 	};
+	const getRecovery = () => durable?.checkpoint ?? null;
 	const dependencies = () => ({
+		getRecovery,
 		client: owner.client,
 		adapter: owner.adapter,
 		index: owner.index,
@@ -1017,6 +1137,33 @@ async function interruptForceFinalization(
 			}
 		},
 	});
+	const wireJournal = () =>
+		owner.client.setUploadJournal(
+			new UploadJournal(
+				owner.client,
+				owner.index,
+				async () => {
+					await owner.saved();
+				},
+				getRecovery,
+				(upload) => confirmForceSuccessor(dependencies(), upload),
+			),
+		);
+	if (boundary === "dispatch") {
+		wireJournal();
+		disk.afterRequest = async (method, _, path) => {
+			if (
+				method === "PUT" &&
+				path === canonicalPath &&
+				durable?.checkpoint?.direct?.stage === "publishing"
+			) {
+				disk.afterRequest = undefined;
+				durable.device = owner.crash();
+				interrupted = true;
+				throw new Error("Process stopped after Disk applied the PUT");
+			}
+		};
+	}
 	const plan = await prepareForceReplacement(dependencies(), "from_local");
 	assert.ok(plan);
 	const partial = await applyForceReplacement(
@@ -1037,6 +1184,9 @@ async function interruptForceFinalization(
 	assert.equal(saved.checkpoint.direct!.stage, "publishing");
 	owner.crash();
 	const restart = () => {
+		if (boundary === "dispatch") {
+			interrupted = false;
+		}
 		owner = make(disk, "receipt-owner", null, owner.vault, saved.device);
 		Object.assign(owner.settings, saved.settings);
 		return owner;
@@ -1054,10 +1204,8 @@ async function interruptForceFinalization(
 		lastWrite,
 		restartForFull() {
 			const restarted = restart();
-			restarted.engine.setForceReplacementPorts({
-				...dependencies(),
-				getRecovery: () => lastWrite().checkpoint,
-			});
+			wireJournal();
+			restarted.engine.setForceReplacementPorts(dependencies());
 			return restarted;
 		},
 		get owner() {
@@ -1090,11 +1238,32 @@ async function interruptForceFinalization(
 for (const encrypted of [false, true]) {
 	const mode = encrypted ? "encrypted" : "plaintext";
 	test(`ordinary full finishes ${mode} Force and receives the successor edit in one session`, async (context) => {
+		await checkSuccessor(context, "receipt");
+		await checkSuccessor(context, "dispatch");
+	});
+
+	async function checkSuccessor(
+		context: TestContext,
+		boundary: "dispatch" | "receipt",
+	) {
 		const run = await interruptForceFinalization(
 			context,
 			encrypted,
-			"receipt",
+			boundary,
 		);
+		if (boundary === "dispatch") {
+			assert.equal(run.saved.device.pendingUploads?.length, 1);
+			const published = run.disk.files.get(run.canonicalPath)!;
+			run.disk.files.set(run.canonicalPath, run.maintenance);
+			const waiting = run.restartForFull();
+			run.observeWrites();
+			assert.equal(
+				(await waiting.engine.checkPendingUploads()).unresolved,
+				1,
+			);
+			assert.deepEqual(run.writes, []);
+			run.disk.files.set(run.canonicalPath, published);
+		}
 		const other = run.make(run.disk, "successor", run.plan.codec);
 		await other.full();
 		other.vault.put("note.md", bytes("successor edit"));
@@ -1102,6 +1271,13 @@ for (const encrypted of [false, true]) {
 		const successor = await other.canonical();
 		const before = new Map(run.disk.files);
 		const restarted = run.restartForFull();
+		run.observeWrites();
+		if (boundary === "dispatch" && encrypted) {
+			const review = await restarted.engine.checkPendingUploads();
+			assert.equal(review.confirmed, 1);
+			assert.ok(run.lastWrite().checkpoint);
+			assert.deepEqual(run.writes, []);
+		}
 		restarted.assertLocal("note.md", "chosen");
 		const result = await restarted.full();
 		assert.equal(result.replacementCommitted, true);
@@ -1116,8 +1292,11 @@ for (const encrypted of [false, true]) {
 			restarted.lastSaved().localState.files["note.md"]?.sha256,
 			successor.files["note.md"]?.sha256,
 		);
+		assert.equal(restarted.lastSaved().pendingUploads, undefined);
+		assert.equal((await restarted.full()).downloaded, 0);
+		assert.ok(run.writes.every((request) => request.endsWith("/move")));
 		assert.deepEqual(run.disk.files, before);
-	});
+	}
 
 	test(`Force ${mode} finalization preserves a successor edit after restart`, async (context) => {
 		for (const boundary of ["receipt", "clear"] as const) {

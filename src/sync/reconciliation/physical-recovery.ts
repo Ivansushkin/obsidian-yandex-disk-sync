@@ -1,6 +1,9 @@
 import type { FileMetadata, IndexMove, SyncResult } from "../../types";
 import { logger } from "../../utils/logger";
-import { isVaultTrashPath } from "../../utils/path-utils";
+import {
+	isVaultTrashPath,
+	shouldTraverseSyncDirectory,
+} from "../../utils/path-utils";
 import { runWithConcurrencySettled } from "../../utils/semaphore";
 import * as syncErrors from "../errors";
 import * as fileOperations from "../files/operations";
@@ -27,6 +30,62 @@ export type Dependencies = Pick<
 /** Historical trash moves may be retired without executing their physical phase. */
 export function isVaultTrashMove(move: IndexMove): boolean {
 	return isVaultTrashPath(move.fromPath) || isVaultTrashPath(move.toPath);
+}
+
+/** Collect only materialized targets owned by this exact move. */
+function folderMovePairs(
+	deps: Pick<Dependencies, "indexManager">,
+	move: IndexMove,
+) {
+	const index = deps.indexManager.getRemoteIndex();
+	const fromPrefix = `${move.fromPath.replace(/\/+$/, "")}/`;
+	const toPrefix = `${move.toPath.replace(/\/+$/, "")}/`;
+	const targets = Object.entries(index.files).filter(
+		([path, metadata]) =>
+			path.startsWith(toPrefix) &&
+			metadata.deleted !== true &&
+			metadata.lastModifiedBy === move.lastModifiedBy &&
+			metadata.mutationSeq === move.mutationSeq,
+	);
+	return targets.map(([toPath, target]) => {
+		const fromPath = `${fromPrefix}${toPath.slice(toPrefix.length)}`;
+		return { fromPath, toPath, source: index.files[fromPath], target };
+	});
+}
+
+/** Excluded moves remain pending for an installation that can inspect their files. */
+export function classifyMoveSelection(
+	deps: Pick<Dependencies, "vaultAdapter" | "settings" | "indexManager">,
+	move: IndexMove,
+	pairs = move.kind === "folder" ? folderMovePairs(deps, move) : [],
+): "both" | "neither" | "mixed" {
+	if (pairs.length) {
+		let count = 0;
+		for (const pair of pairs) {
+			count +=
+				Number(deps.vaultAdapter.shouldSync(pair.fromPath)) +
+				Number(deps.vaultAdapter.shouldSync(pair.toPath));
+		}
+		if (count === 0) {
+			return "neither";
+		}
+		return count === pairs.length * 2 ? "both" : "mixed";
+	}
+	const { syncPatterns, excludePatterns, syncHiddenFiles } = deps.settings;
+	const selected = (path: string) =>
+		move.kind === "folder"
+			? shouldTraverseSyncDirectory(
+					path,
+					syncPatterns,
+					excludePatterns,
+					syncHiddenFiles,
+					deps.vaultAdapter.vault.configDir,
+					deps.settings.hiddenPatternMode === "explicit",
+				)
+			: deps.vaultAdapter.shouldSync(path);
+	const source = selected(move.fromPath),
+		target = selected(move.toPath);
+	return source === target ? (source ? "both" : "neither") : "mixed";
 }
 
 /** Return whether a full session still has guarded physical work to resume. */
@@ -70,8 +129,23 @@ export async function resumePendingMoves(
 				changed = true;
 				continue;
 			}
+			const pairs =
+				move.kind === "folder" ? folderMovePairs(deps, move) : [];
+			const selection = classifyMoveSelection(deps, move, pairs);
+			if (selection === "neither") {
+				continue;
+			}
+			if (selection === "mixed") {
+				throw new Error(
+					"Pending move crosses the current sync filters",
+				);
+			}
 			if (move.kind === "folder") {
-				const folderResult = await resumePendingFolderMove(deps, move);
+				const folderResult = await resumePendingFolderMove(
+					deps,
+					move,
+					pairs,
+				);
 				if (folderResult.unresolved > 0) {
 					throw new Error(
 						`${folderResult.unresolved} child move(s) remain unresolved`,
@@ -196,28 +270,24 @@ export async function resumePendingMoves(
 	);
 }
 
-/** Resume the file-level physical work authorized by one folder move. */
+/** Full sync passes the selected pairs directly. Independent retries must check the filters. */
 export async function resumePendingFolderMove(
 	deps: Dependencies,
 	move: IndexMove,
+	selectedPairs?: ReturnType<typeof folderMovePairs>,
 ): Promise<{ recovered: number; unresolved: number }> {
 	if (typeof move.mutationSeq !== "number") {
 		return { recovered: 0, unresolved: 1 };
 	}
 	const index = deps.indexManager.getRemoteIndex();
-	const fromPrefix = `${move.fromPath.replace(/\/+$/, "")}/`;
-	const toPrefix = `${move.toPath.replace(/\/+$/, "")}/`;
-	const targets = Object.entries(index.files).filter(
-		([path, metadata]) =>
-			path.startsWith(toPrefix) &&
-			metadata.deleted !== true &&
-			metadata.lastModifiedBy === move.lastModifiedBy &&
-			metadata.mutationSeq === move.mutationSeq,
-	);
-	const pairs = targets.map(([toPath, target]) => {
-		const fromPath = `${fromPrefix}${toPath.slice(toPrefix.length)}`;
-		return { fromPath, toPath, source: index.files[fromPath], target };
-	});
+	const pairs = selectedPairs ?? folderMovePairs(deps, move);
+	if (
+		!selectedPairs &&
+		pairs.length &&
+		classifyMoveSelection(deps, move, pairs) !== "both"
+	) {
+		return { recovered: 0, unresolved: pairs.length };
+	}
 	const results = await runWithConcurrencySettled(
 		pairs.map(({ fromPath, toPath, source }) => async () => {
 			const action = deps.indexManager.enqueuePhysicalAction(
@@ -276,8 +346,9 @@ export async function resumePendingPhysicalActions(
 		.getPendingPhysicalActions()
 		.filter(
 			(action) =>
-				action.type === "delete-local" ||
-				action.type === "delete-remote",
+				(action.type === "delete-local" ||
+					action.type === "delete-remote") &&
+				deps.vaultAdapter.shouldSync(action.path),
 		);
 	for (const action of actions) {
 		try {
@@ -333,6 +404,13 @@ export function reconcileCompletedPhysicalActions(
 ): boolean {
 	let changed = false;
 	for (const action of deps.indexManager.getPendingPhysicalActions()) {
+		if (
+			!deps.vaultAdapter.shouldSync(action.path) ||
+			(action.targetPath &&
+				!deps.vaultAdapter.shouldSync(action.targetPath))
+		) {
+			continue;
+		}
 		const completed =
 			(action.type === "delete-local" && !localFiles.has(action.path)) ||
 			(action.type === "delete-remote" &&

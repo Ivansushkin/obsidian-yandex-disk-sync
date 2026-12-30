@@ -415,6 +415,7 @@ import { persistenceHarness } from "./helpers/lifecycle-fixtures";
 test("mobile host waits for a real old full then uses a new invocation and saves completion", async (t) => {
 	for (const source of [
 		"host",
+		"first-manual",
 		"manual-active",
 		"scheduler",
 		"cold-hidden",
@@ -486,6 +487,48 @@ test("mobile host waits for a real old full then uses a new invocation and saves
 		});
 		plugin["initializeMobileRecovery"]();
 		try {
+			if (source === "first-manual") {
+				const authorization = {
+					clientId: "test-client",
+					grantId: "grant",
+					refreshToken: "synthetic",
+					expiresAt: 1,
+				};
+				const persistence = plugin["persistence"];
+				await persistence.persistAuthentication(
+					{ kind: "interactive", token: "old", authorization },
+					() => {},
+				);
+				plugin["ensureFreshAuthorization"] = async () => {
+					await persistence.persistAuthentication(
+						{ kind: "refresh", token: "renewed", authorization },
+						() => {},
+					);
+					return true;
+				};
+				nativeWrites = 1;
+				const first = plugin.runFullSync();
+				const duplicate = plugin.runFullSync();
+				await new Promise<void>((resolve) => setImmediate(resolve));
+				assert.equal(
+					plugin["mobileRecovery"]!.getPresentation()?.phase,
+					"waiting-native",
+				);
+				assert.equal(sessions, 0);
+				nativeWrites = 0;
+				plugin["mobileRecovery"]!.notifyActivityChanged();
+				release.resolve();
+				const result = await first;
+				assert.equal(result?.success, true);
+				assert.equal(await duplicate, result);
+				assert.equal(sessions, 1);
+				assert.equal(plugin.settings.yandexTokenSecret, "renewed");
+				assert.equal(
+					plugin["persistence"].current?.settings.manualSyncRequired,
+					false,
+				);
+				continue;
+			}
 			if (source === "cold-hidden") {
 				doc.visibilityState = "hidden";
 				doc.dispatchEvent(new Event("visibilitychange"));

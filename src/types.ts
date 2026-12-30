@@ -37,8 +37,11 @@ export interface YandexDiskSyncSettings {
 	syncPatterns: string[];
 	/** Patterns for excluding files from synchronization */
 	excludePatterns: string[];
-	/** Synchronize .obsidian folder */
-	syncDotObsidian: boolean;
+	/** Include dot-prefixed entries and their descendants, including configuration. */
+	syncHiddenFiles: boolean;
+	hiddenSyncPromptPending: boolean;
+	/** Keep previously dormant hidden includes inactive until accepted on this device. */
+	hiddenPatternMode: "explicit" | "pending" | "legacy";
 	/** Unique device identifier */
 	deviceId: string;
 	/** Debounce delay for real-time sync in ms */
@@ -79,7 +82,9 @@ export const DEFAULT_SETTINGS: YandexDiskSyncSettings = {
 	enableRealtimeSync: true,
 	syncPatterns: ["**"],
 	excludePatterns: ["workspace.json", "cache"],
-	syncDotObsidian: false,
+	syncHiddenFiles: false,
+	hiddenSyncPromptPending: false,
+	hiddenPatternMode: "explicit",
 	deviceId: "",
 	debounceDelay: 1000,
 	maxConcurrency: 20,
@@ -193,6 +198,7 @@ export const CURRENT_INDEX_FORMAT = "sync-index" as const;
 
 /** Frozen user selection; replacement never widens ordinary sync filters. */
 export interface EncryptionReplacementScope {
+	hiddenPatternMode?: "explicit";
 	syncPatterns: string[];
 	excludePatterns: string[];
 	syncDotObsidian: boolean;
@@ -223,7 +229,22 @@ export interface EncryptionEpochAdoption {
 	preservedRawPaths: string[];
 }
 
+/** One reserved physical overwrite. It is not a published file or a FIFO receipt. */
+export interface UploadIntent {
+	id: string;
+	path: string;
+	/** Null combines older uncertain writes. Preserve both sides on any subsequent divergence. */
+	sha256: string | null;
+	revision: number;
+	deviceId: string;
+	seq: number;
+}
+
+/** A completed synchronous PUT can be retired only after its content wins the locked merge. */
+export type UploadRetirement = UploadIntent & { written?: true };
+
 export interface SyncIndex {
+	uploadIntents?: UploadIntent[];
 	/** Stable artifact marker; causal revisions are stored separately. */
 	format: typeof CURRENT_INDEX_FORMAT;
 	/** Causal generation replaced by explicit Force or authoritative encryption */
@@ -301,7 +322,35 @@ export interface RemoteStorageScope {
 	rootResourceId: string;
 }
 
+/** Physical PUT receipt. It never grants permission to resend the body. */
+export interface PendingUpload extends RemoteStorageScope {
+	/** Disk explicitly returned 202. A transport interruption has no such receipt. */
+	accepted?: true;
+	/** Legacy metadata. An operation status never authorizes a retry. */
+	providerOperationId?: string;
+	id: string;
+	deviceId: string;
+	operationId: string;
+	epoch: string | null;
+	kind: "file" | "index" | "manifest" | "archive";
+	path: string;
+	rawSha256: string;
+	mutation: {
+		path: string;
+		sha256: string;
+		baselineSha256: string | null;
+		size: number;
+	} | null;
+}
+
 export interface LocalSyncState {
+	/** Exact reservations this device can retire in its bound root and observed epoch. */
+	uploadRetirements?: RemoteStorageScope & {
+		epoch: string;
+		entries: UploadRetirement[];
+	};
+	/** Legacy hidden paths awaiting reconciliation. A hash can identify unchanged local bytes only. */
+	unverifiedHiddenPaths?: Record<string, string | null>;
 	/** Device-local progress of an interrupted authoritative receive. */
 	replacementReceive?: LocalReplacementReceive;
 	/** Physical root that owns this device's causal history. */

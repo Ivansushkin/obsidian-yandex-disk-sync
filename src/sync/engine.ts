@@ -1,3 +1,5 @@
+import type { TFile } from "obsidian";
+import { computeSha256 } from "../utils/hash-utils";
 import { EncryptionReplacementRevokedError } from "../crypto/replacement";
 import type { RemoteAuthorityObservation } from "./canonical/manager";
 import { VaultAdapter } from "../api/vault-adapter";
@@ -37,6 +39,7 @@ import type {
 import {
 	SyncCoordinator,
 	type ActiveSyncSession,
+	type SyncRunHooks,
 	type QueuedSyncSession,
 } from "./coordinator";
 import * as syncErrors from "./errors";
@@ -47,8 +50,8 @@ import * as fileRename from "./files/rename";
 import * as realtimeSync from "./realtime/batch";
 import { renameBatchNow } from "./realtime/rename-batch";
 import {
-	type DurableFileRenameEvent,
 	type DurableRenameEvent,
+	type DurableFolderDeleteEvent,
 	type FileRenameOutcome,
 	type FolderMutationOutcome,
 	type RealtimeBatchResult,
@@ -70,6 +73,13 @@ import {
 	assertForceRecovery,
 	type ForceDirection,
 } from "./workflows/force-state";
+import { receiveIndependentFiles } from "./workflows/pending-receive";
+import { UploadPendingError } from "../errors";
+import {
+	isInterruptedFile,
+	isOrdinaryFileUpload,
+	type UploadReview,
+} from "./local/pending-uploads";
 import * as fullSync from "./workflows/full";
 export type {
 	ExternalSyncBlock,
@@ -110,6 +120,7 @@ export class SyncEngine {
 			failure?: FailureSummary;
 		}
 	>();
+	private delayedWatcherEvents = new WeakMap<TFile, string>();
 	private expectedWatcherEvents = new Map<
 		string,
 		Set<{ consumed: boolean }>
@@ -169,6 +180,19 @@ export class SyncEngine {
 		this.indexManager = indexManager;
 		this.conflictResolver = new ConflictResolver();
 		this.settings = settings;
+		vaultAdapter?.setWriteLifetimeGuard?.(() => {
+			const assertLifetime = this.createReadLifetimeGuard();
+			const version = yandexClient.getReadConfigurationVersion();
+			return () => {
+				assertLifetime();
+				if (
+					this.isPaused ||
+					yandexClient.getReadConfigurationVersion() !== version
+				) {
+					throw new Error("Local write interrupted");
+				}
+			};
+		});
 		this.coordinator = new SyncCoordinator({
 			onPendingWorkChanged: () => this.updateState({}),
 			onQueued: (session) => this.handleSessionQueued(session),
@@ -385,6 +409,130 @@ export class SyncEngine {
 		return this.isPaused;
 	}
 
+	private pendingWatcherPaths?: () => string[];
+
+	setPendingWatcherPaths(read: () => string[]): void {
+		this.pendingWatcherPaths = read;
+	}
+
+	/** A partial receive never settles the watcher, advances a revision or resumes Force. */
+	receiveNewFilesWhilePending(onPartial?: (count: number) => void): Promise<{
+		downloaded: number;
+		unresolved: number;
+	}> {
+		const lifetime = this.createReadLifetimeGuard();
+		const current = () => {
+			lifetime();
+			if (
+				this.isPaused ||
+				this.getHighestPriorityExternalBlock() ||
+				this.forceReplacementPorts?.getRecovery?.()
+			) {
+				throw new UploadPendingError();
+			}
+		};
+		return this.coordinator.run("maintenance", async () => {
+			current();
+			const report =
+				await this.yandexClient.inspectPendingUploads(current);
+			const context = this.getSyncLifecycleContext();
+			this.recordSessionOutcome(context.sessionId, true);
+			if (!report.unresolved) {
+				return { downloaded: 0, unresolved: 0 };
+			}
+			if (
+				!report.canReceiveNew ||
+				!this.pendingWatcherPaths ||
+				!this.indexSaveCallback
+			) {
+				throw new UploadPendingError();
+			}
+			try {
+				await this.notifySyncPauseCallbacks(context);
+				current();
+				const downloaded = await receiveIndependentFiles(
+					this.fullSyncDependencies(),
+					this.indexManager.uploadStore.getPendingUploads(),
+					this.pendingWatcherPaths,
+					current,
+					{ onPartial },
+				);
+				return { downloaded, unresolved: report.unresolved };
+			} finally {
+				this.expectedWatcherEvents.clear();
+				await this.notifySyncResumeCallbacks({
+					...context,
+					success: false,
+				});
+			}
+		});
+	}
+
+	hasInterruptedUpload(): boolean {
+		return (
+			this.indexManager.uploadStore
+				?.getPendingUploads()
+				.some(isInterruptedFile) ?? false
+		);
+	}
+
+	/** Pre-full renames and deletions must pass the same admission check as full sync. */
+	async prepareWatcherDrain(): Promise<void> {
+		if (
+			this.indexManager.uploadStore
+				?.getPendingUploads()
+				.some(isOrdinaryFileUpload)
+		) {
+			await this.coordinator.run("maintenance", () =>
+				this.yandexClient.recoverPendingUploads(true),
+			);
+		}
+	}
+
+	/** Run an explicit receipt check without triggering a full sync or a Force retry. */
+	checkPendingUploads(): Promise<UploadReview> {
+		const lifetime = this.createReadLifetimeGuard();
+		const current = () => {
+			lifetime();
+			if (this.isPaused) {
+				throw new UploadPendingError();
+			}
+		};
+		return this.coordinator.run("maintenance", async () => {
+			current();
+			const report =
+				await this.yandexClient.inspectPendingUploads(current);
+			current();
+			if (report.canReceiveNew) {
+				report.canReceiveNew = false;
+				if (
+					this.pendingWatcherPaths &&
+					this.indexSaveCallback &&
+					!this.getHighestPriorityExternalBlock() &&
+					!this.forceReplacementPorts?.getRecovery?.()
+				) {
+					try {
+						await receiveIndependentFiles(
+							this.fullSyncDependencies(),
+							this.indexManager.uploadStore.getPendingUploads(),
+							this.pendingWatcherPaths,
+							current,
+							{ checkOnly: true },
+						);
+						report.canReceiveNew = true;
+					} catch {
+						current();
+					}
+				}
+			}
+			this.recordSessionOutcome(
+				this.getSyncLifecycleContext().sessionId,
+				true,
+			);
+			return report;
+		});
+	}
+
 	/**
 	 * Serialize an encryption transition and buffer watcher events until it
 	 * has fully completed.
@@ -394,6 +542,7 @@ export class SyncEngine {
 			const context = this.getSyncLifecycleContext();
 			let success = false;
 			try {
+				await this.yandexClient.recoverPendingUploads?.();
 				await this.notifySyncPauseCallbacks(context);
 				const result = await task();
 				success = true;
@@ -428,8 +577,19 @@ export class SyncEngine {
 	consumeInternalWatcherEvent(
 		path: string,
 		action: "upload" | "delete" | "rename",
+		file?: TFile,
 	): boolean {
 		const key = `${action}:${path}`;
+		if (file && action === "delete") {
+			const current = this.vaultAdapter.getFile?.(path);
+			if (this.delayedWatcherEvents.get(file) === key) {
+				this.delayedWatcherEvents.delete(file);
+				return true;
+			}
+			if (current && current !== file) {
+				return true;
+			}
+		}
 		const receipts = this.expectedWatcherEvents.get(key);
 		const receipt =
 			receipts && [...receipts].find((value) => !value.consumed);
@@ -450,6 +610,33 @@ export class SyncEngine {
 		return true;
 	}
 
+	/** A delayed notification can point at a real edit on the same mutable Vault object. */
+	takeDelayedUploadCheck(file: TFile): (() => Promise<boolean>) | undefined {
+		const path = file.path;
+		if (this.delayedWatcherEvents.get(file) !== `upload:${path}`) {
+			return;
+		}
+		this.delayedWatcherEvents.delete(file);
+		const baseline = this.indexManager.getLocalIndex().files[path];
+		if (!baseline || baseline.deleted || !baseline.sha256) {
+			return;
+		}
+		const expected = baseline.sha256;
+		return async () => {
+			try {
+				const sha256 = await computeSha256(
+					await this.vaultAdapter.readFile(path),
+				);
+				return (
+					sha256 === expected &&
+					this.vaultAdapter.getFile(path) === file
+				);
+			} catch {
+				return false;
+			}
+		};
+	}
+
 	private expectWatcherEvent(
 		path: string,
 		action: "upload" | "delete" | "rename",
@@ -458,6 +645,8 @@ export class SyncEngine {
 		const receipts =
 			this.expectedWatcherEvents.get(key) ??
 			new Set<{ consumed: boolean }>();
+		const original =
+			action === "delete" ? this.vaultAdapter.getFile?.(path) : null;
 		const receipt = { consumed: false };
 		receipts.add(receipt);
 		this.expectedWatcherEvents.set(key, receipts);
@@ -467,6 +656,14 @@ export class SyncEngine {
 			expectedEvents: receipts.size,
 		});
 		return () => {
+			if (!receipt.consumed) {
+				const current = this.vaultAdapter.getFile?.(path);
+				if (original && current !== original) {
+					this.delayedWatcherEvents.set(original, key);
+				} else if (action === "upload" && current) {
+					this.delayedWatcherEvents.set(current, key);
+				}
+			}
 			receipts.delete(receipt);
 			if (
 				receipts.size === 0 &&
@@ -762,10 +959,66 @@ export class SyncEngine {
 	}
 
 	/**
-	 * Classify a missing-target watcher rename from the final in-memory state of
+	 * Classify a deferred rename or deletion from the final in-memory state of
 	 * a successful full reconciliation without performing remote operations.
 	 */
-	classifyPostFullRename(event: DurableFileRenameEvent): FileRenameOutcome {
+	classifyPostFullEvent(
+		event:
+			DurableRenameEvent | DurableFolderDeleteEvent | RealtimeFileEvent,
+	): Promise<FileRenameOutcome> {
+		if (event.action !== "rename" && event.action !== "delete-folder") {
+			const canonical = this.indexManager.getRemoteIndex();
+			const file = canonical.files[event.path];
+			const { deviceId } = this.settings;
+			const local = this.indexManager.getLocalIndex().files[event.path];
+			const unbound =
+				event.mutationSeq === undefined &&
+				event.mutationId === undefined;
+			const covered =
+				event.action === "delete" &&
+				event.epoch === canonical.epoch &&
+				(unbound ||
+					(event.mutationSeq !== undefined &&
+						event.mutationSeq > 0 &&
+						event.mutationId ===
+							`${deviceId}:${event.mutationSeq}` &&
+						(canonical.appliedMutationSeq[deviceId] ?? 0) >=
+							event.mutationSeq));
+			const related = (item: { path: string; targetPath?: string }) =>
+				item.path === event.path || item.targetPath === event.path;
+			const settled =
+				covered &&
+				!this.indexManager.getPendingMutations().some(related) &&
+				!this.indexManager.getPendingPhysicalActions().some(related) &&
+				!Object.values(canonical.moves).some(
+					(move) =>
+						move.pending &&
+						(move.fromPath === event.path ||
+							move.toPath === event.path),
+				);
+			let status: FileRenameOutcome["status"] = "retry";
+			if (settled && (!file || file.deleted)) {
+				status = "completed";
+			} else if (
+				settled &&
+				file &&
+				!file.deleted &&
+				local &&
+				!local.deleted &&
+				local.sha256 === file.sha256
+			) {
+				status = "superseded";
+			}
+			return Promise.resolve({
+				status,
+				canonicalRevision: canonical.revision,
+				epoch: canonical.epoch,
+				remoteStarted: false,
+				reason: unbound
+					? "local-successor"
+					: "delete-after-pending-put",
+			});
+		}
 		return fileRename.classifyPostFullRenameOutcome(
 			this.fileRenameDependencies(),
 			event,
@@ -1107,71 +1360,60 @@ export class SyncEngine {
 		) => void | Promise<void>,
 	): Promise<RealtimeBatchResult> {
 		let windowsSettled = false;
-		const batchResult = await this.coordinator
-			.run(
-				"realtime",
-				async () => {
-					const deps = this.realtimeSyncDependencies(
-						async (result) => {
-							if (this.epochReplacementPending) {
-								result.requiresFullSync = "epoch-replaced";
-							}
-							const session =
-								this.coordinator.getActiveSession()!;
-							await settle?.(result, {
+		const batchResult = await this.runRealtime(
+			async () => {
+				const deps = this.realtimeSyncDependencies(async (result) => {
+					if (this.epochReplacementPending) {
+						result.requiresFullSync = "epoch-replaced";
+					}
+					const session = this.coordinator.getActiveSession()!;
+					await settle?.(result, {
+						sessionId: session.id,
+						kind: session.kind,
+					});
+					windowsSettled = true;
+				});
+				const lifetime = this.indexManager.createCanonicalReadSession(
+					this.createReadLifetimeGuard(),
+				);
+				deps.readCanonical = lifetime;
+				deps.assertCurrent = () => lifetime.assertCurrent();
+				try {
+					return await this.yandexClient.withWriteGuard(
+						() => lifetime.assertCurrent(),
+						() => realtimeSync.reconcileRealtimeBatch(deps, events),
+					);
+				} finally {
+					lifetime.close();
+				}
+			},
+			{
+				settle: async (outcome, session) => {
+					if (outcome.status === "fulfilled") {
+						if (!windowsSettled) {
+							await settle?.(outcome.value, {
 								sessionId: session.id,
 								kind: session.kind,
 							});
-							windowsSettled = true;
-						},
-					);
-					const lifetime =
-						this.indexManager.createCanonicalReadSession(
-							this.createReadLifetimeGuard(),
-						);
-					deps.readCanonical = lifetime;
-					deps.assertCurrent = () => lifetime.assertCurrent();
-					try {
-						return await this.yandexClient.withWriteGuard(
-							() => lifetime.assertCurrent(),
-							() =>
-								realtimeSync.reconcileRealtimeBatch(
-									deps,
-									events,
+						}
+						const result = outcome.value;
+						this.recordSessionOutcome(
+							session.id,
+							result.retry.length > 0 ||
+								Boolean(result.requiresFullSync) ||
+								this.epochReplacementPending ||
+								result.uploadReceipts.some(
+									(receipt) =>
+										receipt.status === "pending-put",
 								),
+							result.retryFailure,
 						);
-					} finally {
-						lifetime.close();
 					}
 				},
-				{
-					settle: async (outcome, session) => {
-						if (outcome.status === "fulfilled") {
-							if (!windowsSettled) {
-								await settle?.(outcome.value, {
-									sessionId: session.id,
-									kind: session.kind,
-								});
-							}
-							const result = outcome.value;
-							this.recordSessionOutcome(
-								session.id,
-								result.retry.length > 0 ||
-									Boolean(result.requiresFullSync) ||
-									this.epochReplacementPending ||
-									result.uploadReceipts.some(
-										(receipt) =>
-											receipt.status === "pending-put",
-									),
-								result.retryFailure,
-							);
-						}
-					},
-				},
-			)
-			.finally(() => {
-				this.realtimeGuardValidationToken = undefined;
-			});
+			},
+		).finally(() => {
+			this.realtimeGuardValidationToken = undefined;
+		});
 		if (this.epochReplacementPending) {
 			batchResult.requiresFullSync = "epoch-replaced";
 		}
@@ -1186,35 +1428,31 @@ export class SyncEngine {
 			lifecycle: SyncLifecycleContext,
 		) => void | Promise<void>,
 	): Promise<RenameBatchResult | null> {
-		return await this.coordinator
-			.run(
-				"realtime",
-				() => {
-					this.setSyncPhase("applying", t("status.op.renaming_file"));
-					const deps = this.fileRenameDependencies();
-					return this.yandexClient.withWriteGuard(
-						deps.assertActive,
-						() => renameBatchNow(deps, events),
-					);
+		return await this.runRealtime(
+			() => {
+				this.setSyncPhase("applying", t("status.op.renaming_file"));
+				const deps = this.fileRenameDependencies();
+				return this.yandexClient.withWriteGuard(deps.assertActive, () =>
+					renameBatchNow(deps, events),
+				);
+			},
+			{
+				settle: async (result, session) => {
+					if (result.status === "fulfilled" && result.value) {
+						await settle(result.value, {
+							sessionId: session.id,
+							kind: session.kind,
+						});
+						this.recordMutationOutcome(
+							session.id,
+							result.value.map((item) => item.outcome),
+						);
+					}
 				},
-				{
-					settle: async (result, session) => {
-						if (result.status === "fulfilled" && result.value) {
-							await settle(result.value, {
-								sessionId: session.id,
-								kind: session.kind,
-							});
-							this.recordMutationOutcome(
-								session.id,
-								result.value.map((item) => item.outcome),
-							);
-						}
-					},
-				},
-			)
-			.finally(() => {
-				this.realtimeGuardValidationToken = undefined;
-			});
+			},
+		).finally(() => {
+			this.realtimeGuardValidationToken = undefined;
+		});
 	}
 
 	/**
@@ -1229,40 +1467,28 @@ export class SyncEngine {
 			lifecycle: SyncLifecycleContext,
 		) => void | Promise<void>,
 	): Promise<FileRenameOutcome> {
-		return await this.coordinator
-			.run(
-				"realtime",
-				() => {
-					this.setSyncPhase("applying", t("status.op.renaming_file"));
-					const deps = this.fileRenameDependencies();
-					return this.yandexClient.withWriteGuard(
-						deps.assertActive,
-						() =>
-							fileRename.renameFileNow(
-								deps,
-								oldPath,
-								newPath,
-								context,
-							),
-					);
+		return await this.runRealtime(
+			() => {
+				this.setSyncPhase("applying", t("status.op.renaming_file"));
+				const deps = this.fileRenameDependencies();
+				return this.yandexClient.withWriteGuard(deps.assertActive, () =>
+					fileRename.renameFileNow(deps, oldPath, newPath, context),
+				);
+			},
+			{
+				settle: async (outcome, session) => {
+					if (outcome.status === "fulfilled") {
+						await settle?.(outcome.value, {
+							sessionId: session.id,
+							kind: session.kind,
+						});
+						this.recordMutationOutcome(session.id, [outcome.value]);
+					}
 				},
-				{
-					settle: async (outcome, session) => {
-						if (outcome.status === "fulfilled") {
-							await settle?.(outcome.value, {
-								sessionId: session.id,
-								kind: session.kind,
-							});
-							this.recordMutationOutcome(session.id, [
-								outcome.value,
-							]);
-						}
-					},
-				},
-			)
-			.finally(() => {
-				this.realtimeGuardValidationToken = undefined;
-			});
+			},
+		).finally(() => {
+			this.realtimeGuardValidationToken = undefined;
+		});
 	}
 
 	/**
@@ -1333,11 +1559,26 @@ export class SyncEngine {
 		};
 	}
 
+	/** Recover accepted writes after queue admission, including pre-full watcher drains. */
+	private runRealtime<T>(
+		task: () => Promise<T>,
+		hooks?: SyncRunHooks<T>,
+	): Promise<T> {
+		return this.coordinator.run(
+			"realtime",
+			async () => {
+				await this.yandexClient.recoverPendingUploads?.();
+				return task();
+			},
+			hooks,
+		);
+	}
+
 	private async enqueueRealtime<T>(
 		task: () => Promise<T>,
 		classify?: (result: T, sessionId: string) => void | Promise<void>,
 	): Promise<T> {
-		return await this.coordinator.run("realtime", async () => {
+		return await this.runRealtime(async () => {
 			this.setSyncPhase("applying", t("status.op.applying_realtime"));
 			const result = await task();
 			await classify?.(result, this.coordinator.getActiveSession()!.id);
@@ -1536,6 +1777,9 @@ export class SyncEngine {
 		let resumeAttempted = false;
 
 		try {
+			await this.yandexClient.recoverPendingUploads?.(
+				lifecycleContext.kind === "full",
+			);
 			await this.notifySyncPauseCallbacks(lifecycleContext);
 			logger.info(
 				"Sync reconciliation started",

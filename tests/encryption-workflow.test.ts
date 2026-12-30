@@ -6,7 +6,13 @@ import {
 	legacyEncryptionFlow as encryptionFlow,
 	startupFlow,
 } from "./helpers/encryption-flow";
-import { MemoryDisk, bytes, device, managedDevices } from "./helpers/sync-flow";
+import {
+	UploadRefused,
+	MemoryDisk,
+	bytes,
+	device,
+	managedDevices,
+} from "./helpers/sync-flow";
 import {
 	isRemoteReadTimeout,
 	NetworkRequestError,
@@ -370,7 +376,7 @@ test("committed encryption workflow recovers on another device before replaying 
 				endpoint === "/upload" &&
 				path === "vault/.obsidian-encrypt.json"
 			) {
-				throw new Error(
+				throw new UploadRefused(
 					"synthetic publication interrupted after commit",
 				);
 			}
@@ -566,7 +572,9 @@ test("precommit rollback survives partial copy restart and ambiguous deletion wi
 				) {
 					writes++;
 					if (writes > 1) {
-						throw new Error("synthetic second-target failure");
+						throw new UploadRefused(
+							"synthetic second-target failure",
+						);
 					}
 				}
 				if (method === "DELETE" && !path.includes(".obsidian-")) {

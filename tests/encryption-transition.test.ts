@@ -189,9 +189,9 @@ test("target read-back separates physical file stamps from strict cleanup proofs
 		await client.uploadFile("vault/note.md", content);
 		const physicalPath = await client.getPhysicalPath("vault/note.md");
 		const rawPath = physicalPath.slice("vault/".length);
-		const sha = createHash("sha256")
-			.update(Buffer.from(disk.files.get(physicalPath)!))
-			.digest("hex");
+		const raw = Buffer.from(disk.files.get(physicalPath)!);
+		const sha = createHash("sha256").update(raw).digest("hex");
+		const md5 = createHash("md5").update(raw).digest("hex");
 		const resource = disk.resource.bind(disk);
 		const modified = "2026-01-01T00:00:00Z";
 		for (const variant of [
@@ -201,9 +201,9 @@ test("target read-back separates physical file stamps from strict cleanup proofs
 				strict: `sha256:${sha}`,
 			},
 			{
-				metadata: { sha256: undefined, md5: "server-md5" },
-				physical: "server-md5",
-				strict: "md5:server-md5",
+				metadata: { sha256: undefined, md5 },
+				physical: md5,
+				strict: `md5:${md5}`,
 			},
 			{
 				metadata: { sha256: undefined, resource_id: "server-id" },
@@ -837,6 +837,8 @@ test("cleanup rechecks canonical ownership and retains ambiguous deletion for re
 		manager.readCanonicalIndex = read;
 		manager.createCanonicalReadSession = (assertCurrent = () => {}) =>
 			Object.assign(read, {
+				assertUnchanged: async () =>
+					assert.fail("Unexpected initial receive during transition"),
 				load: read,
 				assertCurrent,
 				close: () => {},

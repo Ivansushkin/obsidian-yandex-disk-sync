@@ -6,7 +6,12 @@ import {
 } from "../src/sync/workflows/force-replacement";
 import { computeSha256 } from "../src/utils/hash-utils";
 import test from "node:test";
-import { bytes, MemoryDisk, managedDevices } from "./helpers/sync-flow";
+import {
+	UploadRefused,
+	bytes,
+	MemoryDisk,
+	managedDevices,
+} from "./helpers/sync-flow";
 import {
 	encryptionFlow,
 	legacyEncryptionFlow,
@@ -20,6 +25,141 @@ import {
 } from "./helpers/encryption-scenarios";
 import { deferred } from "./helpers/deferred";
 import { afterTest } from "./helpers/test-context";
+
+test("encryption replacement transfers and retires selected files outside the Vault tree", async (t) => {
+	const make = managedDevices(t);
+	const disk = new MemoryDisk();
+	const a = make(disk, "a", null),
+		b = make(disk, "b", null);
+	const ea = encryptionFlow(a),
+		eb = encryptionFlow(b);
+	const path = ".profile/plugins/example/data.json";
+	for (const d of [a, b]) {
+		d.settings.syncHiddenFiles = true;
+		const lookup = d.vault.getAbstractFileByPath.bind(d.vault);
+		d.vault.getAbstractFileByPath = (p) =>
+			p.startsWith(".") ? null : lookup(p);
+	}
+	a.vault.put(path, bytes("one"));
+	a.vault.put("note.md", bytes("visible"));
+	await a.full();
+	await b.full();
+	b.vault.put(".old", bytes("retired"));
+	await transition(a, ea, "enable", "old-password");
+	await eb.workflow.connectForSync("old-password");
+	await b.full();
+	b.assertLocal(".old");
+	b.assertLocal(path, "one");
+	const original = await a.client.getPhysicalPath("vault/" + path);
+	const filters = a.settings.excludePatterns;
+	a.settings.excludePatterns = ["**"];
+	await assert.rejects(
+		transition(a, ea, "rotate", "new-password"),
+		/hidden files/i,
+	);
+	a.settings.excludePatterns = filters;
+	a.settings.syncHiddenFiles = false;
+	for (const mode of ["rotate", "disable"] as const) {
+		await assert.rejects(
+			transition(a, ea, mode, "new-password"),
+			/hidden files/i,
+		);
+		assert.ok(disk.files.has(original));
+		assert.equal(await a.client.getPhysicalPath("vault/" + path), original);
+	}
+	a.settings.syncPatterns = ["**", ".profile"];
+	a.vault.put(path, bytes("two"));
+	await transition(a, ea, "rotate", "new-password");
+	await eb.workflow.connectForSync("new-password");
+	await b.full();
+	b.assertLocal(path, "two");
+	await transition(a, ea, "disable");
+	assert.deepEqual(disk.files.get("vault/" + path), bytes("two"));
+});
+
+test("rotation keeps a late excluded hidden file recoverable across cutover", async (t) => {
+	const make = managedDevices(t);
+	for (const committed of [false, true]) {
+		const disk = new MemoryDisk();
+		const a = make(disk, "owner", null);
+		const flow = encryptionFlow(a);
+		const before = await transitionSource(a, flow, "rotate", {
+			"note.md": "visible",
+		});
+		const raw = await a.client.getPhysicalPath("vault/.late.md");
+		const original = flow.context.getService()!;
+		const body = await original.encrypt(bytes("late edit"));
+		const persist = flow.context.persist.bind(flow.context);
+		if (!committed) {
+			flow.context.persist = async () => {
+				if (disk.files.has(raw) && !flow.context.getTransition()) {
+					throw new Error("interrupted rollback save");
+				}
+				await persist();
+			};
+		}
+		disk.afterRequest = async (method, endpoint, path) => {
+			if (
+				method === "PUT" &&
+				endpoint === "/upload" &&
+				(committed
+					? flow.context.getTransition()?.phase === "index-committed"
+					: path.endsWith(".obsidian-encrypt.json"))
+			) {
+				disk.afterRequest = undefined;
+				disk.files.set(raw, body);
+			}
+		};
+		await assert.rejects(transition(a, flow, "rotate"));
+		assert.deepEqual(disk.files.get(raw), body);
+		if (!committed) {
+			assert.equal((await a.canonical()).epoch, before.epoch);
+			assert.ok(flow.context.getTransition());
+			flow.context.persist = persist;
+			await recoverTransition(a, flow);
+			assert.equal(flow.context.getTransition(), null);
+			assert.deepEqual(
+				await a.client.downloadFile("vault/.late.md"),
+				bytes("late edit"),
+			);
+			continue;
+		}
+		assert.equal(flow.context.getTransition()?.phase, "cleanup");
+		assert.notEqual((await a.canonical()).epoch, before.epoch);
+		// The source device secures its excluded file outside the sync root.
+		assert.deepEqual(
+			await original.decrypt(disk.files.get(raw)!),
+			bytes("late edit"),
+		);
+		disk.files.delete(raw);
+		await recoverTransition(a, flow);
+		assert.equal(flow.context.getTransition(), null);
+		await a.assertSettled({ "note.md": "visible" });
+	}
+});
+
+test("a legacy replacement receipt cannot delete an offline descendant of an exact hidden name", async (t) => {
+	const make = managedDevices(t);
+	const disk = new MemoryDisk();
+	const a = make(disk, "owner", null);
+	const b = make(disk, "returning", null);
+	const owner = encryptionFlow(a);
+	const receiver = encryptionFlow(b);
+	a.settings.hiddenPatternMode = "legacy";
+	a.settings.syncHiddenFiles = true;
+	a.settings.syncPatterns = ["*.md", ".profile"];
+	b.settings.syncPatterns = ["**", ".profile"];
+	a.vault.put("note.md", bytes("before"));
+	await a.full();
+	await b.full();
+	b.vault.put(".profile/keep.json", bytes("offline"));
+	a.vault.put("note.md", bytes("after"));
+	await transition(a, owner, "enable", "synthetic-password");
+	await receiver.workflow.connectForSync("synthetic-password");
+	await b.full();
+	b.assertLocal("note.md", "after");
+	b.assertLocal(".profile/keep.json", "offline");
+});
 
 test("manual admission retries a wrong rotated password after cached startup validation", async (t) => {
 	const make = managedDevices(t);
@@ -277,6 +417,7 @@ test("late full uploads are discarded by collapsed cleanup and cannot return fro
 	for (const kind of ["enable", "disable", "rotate"] as TransitionKind[]) {
 		const disk = new MemoryDisk();
 		const a = createDevice(disk, "a", null);
+		a.settings.syncHiddenFiles = true;
 		const b = createDevice(disk, "b", null);
 		const ea = encryptionFlow(a);
 		const eb = encryptionFlow(b);
@@ -496,6 +637,15 @@ test("authoritative cleanup resumes after restart in its new epoch", async (t) =
 		disk.folders.add("vault/LegacyEmpty/Nested");
 		if (kind !== "enable") {
 			await transition(a, flow, "enable", "source-password");
+		}
+		// Simulate an interrupted pre-upgrade transition with the legacy config-only flag.
+		if (kind === "rotate") {
+			a.settings.hiddenPatternMode = "legacy";
+			const scope = a.index.getEncryptionReplacementScope();
+			a.index.getEncryptionReplacementScope = () => ({
+				...scope,
+				excludePatterns: [...a.settings.excludePatterns],
+			});
 		}
 		let damaged = false;
 		let hashless = "";
@@ -797,6 +947,7 @@ test("collapsed cleanup caps dispatch, joins in-flight deletes and replays ambig
 	const createDevice = managedDevices(t);
 	const disk = new MemoryDisk();
 	const a = createDevice(disk, "a", null);
+	a.settings.syncHiddenFiles = true;
 	const flow = encryptionFlow(a);
 	const expected = Object.fromEntries(
 		Array.from({ length: 6 }, (_, i) => [
@@ -865,6 +1016,81 @@ test("collapsed cleanup caps dispatch, joins in-flight deletes and replays ambig
 	await a.assertSettled(expected);
 });
 
+test("a later cleanup attempt cannot join an authority read already in flight", async (t) => {
+	const disk = new MemoryDisk();
+	const a = managedDevices(t)(disk, "owner", null);
+	const flow = encryptionFlow(a);
+	a.vault.put("Folder/A.md", bytes("first"));
+	a.vault.put("Folder/B.md", bytes("second"));
+	await a.full();
+	const admitted = deferred();
+	const late = deferred();
+	afterTest(t, () => {
+		admitted.resolve();
+		late.resolve();
+	});
+	const check = a.index.assertMaintenanceAuthority.bind(a.index);
+	const remove = a.client.deleteResource.bind(a.client);
+	let checking = false;
+	let revoked = false;
+	let reachedLateAttempt = false;
+	a.index.assertMaintenanceAuthority = async (...args) => {
+		if (revoked) {
+			throw new Error("Replacement superseded");
+		}
+		const proof = await check(...args);
+		if (checking) {
+			// A fresh request for B must observe revocation even before A's proof resolves.
+			revoked = true;
+			admitted.resolve();
+			await late.promise;
+		}
+		return proof;
+	};
+	a.client.deleteResource = async (path, permanent, raw, guard) => {
+		if (path === "vault/Folder/A.md") {
+			checking = true;
+		}
+		if (path === "vault/Folder/B.md") {
+			await admitted.promise;
+			reachedLateAttempt = true;
+			const result = remove(path, permanent, raw, guard);
+			late.resolve();
+			return result;
+		}
+		return remove(path, permanent, raw, guard);
+	};
+	await assert.rejects(transition(a, flow, "enable"));
+	assert.equal(reachedLateAttempt, true);
+	assert.deepEqual(disk.files.get("vault/Folder/B.md"), bytes("second"));
+	assert.equal(flow.context.getTransition()?.phase, "cleanup");
+});
+
+test("restricted cleanup preserves a hidden child created after planning", async (t) => {
+	const disk = new MemoryDisk();
+	const a = managedDevices(t)(disk, "owner", null);
+	const flow = encryptionFlow(a);
+	a.vault.put("Folder/Note.md", bytes("reference"));
+	await a.full();
+	const late = "vault/Folder/.late";
+	disk.beforeRequest = async (method, _, path) => {
+		if (
+			method === "DELETE" &&
+			(path === "vault/Folder" || path === "vault/Folder/Note.md")
+		) {
+			disk.files.set(late, bytes("excluded"));
+		}
+	};
+	await transition(a, flow, "enable");
+	assert.deepEqual(disk.files.get(late), bytes("excluded"));
+	assert.ok(!disk.files.has("vault/Folder/Note.md"));
+	assert.ok(
+		(await a.canonical()).epochAdoption?.preservedRawPaths.includes(
+			"Folder/.late",
+		),
+	);
+});
+
 test("a rejected cleanup guard cannot acknowledge absence after configuration ABA or unload", async (t) => {
 	const createDevice = managedDevices(t);
 	for (const invalidation of ["configuration", "unload"] as const) {
@@ -922,6 +1148,7 @@ test("failed authoritative reception keeps old queues and retries after restart 
 	const disk = new MemoryDisk();
 	const a = createDevice(disk, "a", null);
 	const b = createDevice(disk, "b", null);
+	b.settings.hiddenPatternMode = "legacy";
 	const flow = encryptionFlow(a);
 	a.vault.put("Folder/Note.md", bytes("reference"));
 	await a.full();
@@ -974,8 +1201,13 @@ test("failed authoritative reception keeps old queues and retries after restart 
 	);
 	assert.equal(b.watcher.getDeferredEvents().length, 2);
 	const saved = await b.saved();
+	assert.ok(saved.localState.replacementReceive);
+	saved.localState.replacementReceive.scope.excludePatterns = [
+		...b.settings.excludePatterns,
+	];
 	await b.stop();
 	const restarted = createDevice(disk, "b", null, b.vault, saved);
+	restarted.settings.hiddenPatternMode = "legacy";
 	await restarted.full();
 	await restarted.assertSettled({ "Folder/Note.md": "reference" });
 	assert.equal(restarted.vault.files.has("Offline.md"), false);
@@ -986,6 +1218,7 @@ test("a realtime window cannot dispatch its next PUT after encryption claims mai
 	const disk = new MemoryDisk();
 	const a = createDevice(disk, "a", null);
 	const b = createDevice(disk, "b", null);
+	a.settings.syncHiddenFiles = true;
 	const owner = encryptionFlow(a);
 	const foreign = encryptionFlow(b);
 	startupFlow(a, owner);
@@ -1060,6 +1293,132 @@ test("a realtime window cannot dispatch its next PUT after encryption claims mai
 	});
 });
 
+test("disable rolls back only its own uploads when a competing file wins exclusive creation", async (t) => {
+	const make = managedDevices(t);
+	for (const competing of ["foreign", "same"]) {
+		const disk = new MemoryDisk();
+		const a = make(disk, "a", null);
+		const flow = encryptionFlow(a);
+		a.settings.maxConcurrency = 1;
+		const before = await transitionSource(a, flow, "disable", {
+			"A.md": "first",
+			"B.md": "same",
+		});
+		const source = await a.client.getPhysicalPath("vault/B.md");
+		const original = disk.files.get(source);
+		const baseline = (await a.saved()).localState.files;
+		a.vault.put("A.md", bytes("local edit"));
+		disk.beforeRequest = async (method, endpoint, path) => {
+			if (
+				method === "GET" &&
+				endpoint.endsWith("/resources/upload") &&
+				path === "vault/B.md"
+			) {
+				disk.beforeRequest = undefined;
+				disk.files.set(path, bytes(competing));
+			}
+		};
+		assert.deepEqual(await transition(a, flow, "disable"), {
+			hadErrors: true,
+		});
+		assert.deepEqual(disk.files.get("vault/B.md"), bytes(competing));
+		assert.equal(disk.files.has("vault/A.md"), false);
+		assert.deepEqual(disk.files.get(source), original);
+		const after = await a.canonical();
+		assert.equal(after.epoch, before.epoch);
+		assert.deepEqual(after.files, before.files);
+		assert.equal(after.maintenance, undefined);
+		assert.equal(flow.context.getTransition(), null);
+		assert.deepEqual((await a.saved()).localState.files, baseline);
+		// Once the foreign plaintext is moved aside, the local edit still needs upload.
+		disk.files.delete("vault/B.md");
+		await a.full();
+		await a.assertSettled({ "A.md": "local edit", "B.md": "same" });
+	}
+});
+
+test("disable recovery leaves identical plaintext created before the upload reply", async (t) => {
+	const make = managedDevices(t);
+	const disk = new MemoryDisk();
+	const a = make(disk, "a", null);
+	const flow = encryptionFlow(a);
+	await transitionSource(a, flow, "disable", { "note.md": "same" });
+	let saved: Awaited<ReturnType<typeof flow.saved>> | undefined;
+	let remote: typeof disk.files | undefined;
+	const persist = flow.context.persist.bind(flow.context);
+	flow.context.persist = async () => {
+		await persist();
+		if (!remote) {
+			saved = await flow.saved();
+		}
+	};
+	disk.beforeRequest = async (method, endpoint, path) => {
+		if (
+			method === "GET" &&
+			endpoint.endsWith("/resources/upload") &&
+			path === "vault/note.md"
+		) {
+			disk.beforeRequest = undefined;
+			disk.files.set(path, bytes("same"));
+			remote = structuredClone(disk.files);
+		}
+	};
+	await transition(a, flow, "disable");
+	assert.ok(saved?.transition && remote);
+	await a.stop();
+	disk.files = remote;
+	const restarted = make(disk, "a", null, a.vault, saved.device);
+	Object.assign(restarted.settings, saved.settings);
+	const recovery = encryptionFlow(restarted);
+	recovery.context.setTransition(saved.transition);
+	await recovery.workflow.initEncryption();
+	await recoverTransition(restarted, recovery);
+	assert.deepEqual(disk.files.get("vault/note.md"), bytes("same"));
+	assert.equal((await restarted.canonical()).maintenance, undefined);
+});
+
+test("restart retires an unclaimed rotation after a peer edit and failed local retirement", async (t) => {
+	const make = managedDevices(t);
+	const disk = new MemoryDisk();
+	const a = make(disk, "a", null);
+	const b = make(disk, "b", null);
+	const owner = encryptionFlow(a);
+	const peer = encryptionFlow(b);
+	await transitionSource(a, owner, "rotate", { "A.md": "initial" });
+	await peer.workflow.connectForSync("source-password");
+	await b.full();
+	const previous = await a.saved();
+	const persist = owner.context.persist.bind(owner.context);
+	let remote: typeof disk.files | undefined;
+	owner.context.persist = async () => {
+		if (!owner.context.getTransition()) {
+			throw new Error("interrupted checkpoint retirement");
+		}
+		await persist();
+		if (!remote && owner.context.getTransition()?.phase === "prepared") {
+			b.vault.put("A.md", bytes("peer edit"));
+			await b.full();
+			remote = structuredClone(disk.files);
+		}
+	};
+	await assert.rejects(transition(a, owner, "rotate"));
+	const saved = await owner.saved();
+	assert.equal(saved.transition?.phase, "prepared");
+	assert.deepEqual(disk.files, remote);
+	await a.stop();
+	const restarted = make(disk, "a", null, a.vault, saved.device);
+	Object.assign(restarted.settings, saved.settings);
+	const flow = encryptionFlow(restarted);
+	flow.context.setTransition(saved.transition);
+	await flow.workflow.initEncryption();
+	await recoverTransition(restarted, flow);
+	assert.equal(flow.context.getTransition(), null);
+	assert.deepEqual(disk.files, remote);
+	assert.deepEqual(await restarted.saved(), previous);
+	await restarted.full();
+	restarted.assertLocal("A.md", "peer edit");
+});
+
 test("pre-commit rollback proves locally new target files without widening the source reference", async (t) => {
 	const createDevice = managedDevices(t);
 	const disk = new MemoryDisk();
@@ -1079,7 +1438,7 @@ test("pre-commit rollback proves locally new target files without widening the s
 			!path.includes(".obsidian-") &&
 			++writes > 1
 		) {
-			throw new Error("synthetic second target unavailable");
+			throw new UploadRefused("synthetic second target unavailable");
 		}
 	};
 	await assert.rejects(transition(a, flow, "enable"));

@@ -1,3 +1,4 @@
+import { isUploadPending } from "../../errors";
 import {
 	ForceRecoveryPendingError,
 	type ForceRecovery,
@@ -266,6 +267,9 @@ export class ForcePublication {
 						false,
 					);
 				} catch (error) {
+					if (isUploadPending(error)) {
+						throw error;
+					}
 					uploadError = error;
 				}
 				const written =
@@ -338,6 +342,9 @@ export class ForcePublication {
 					canonicalSha256: hash,
 				};
 			} catch (error) {
+				if (isUploadPending(error)) {
+					throw error;
+				}
 				// Never overwrite a canonical created by another operation during an ambiguous reply.
 				if (
 					!published &&
@@ -426,6 +433,9 @@ export class ForcePublication {
 					},
 				);
 			} catch (error) {
+				if (isUploadPending(error)) {
+					throw error;
+				}
 				writeError = error;
 			}
 			const observed = await this.deps.client.downloadStableRawFile(path);

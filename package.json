@@ -1,6 +1,6 @@
 {
 	"name": "yandex-disk-sync",
-	"version": "2.5.0",
+	"version": "2.6.0",
 	"description": "Sync Obsidian vault with Yandex Disk",
 	"main": "main.js",
 	"type": "module",
@@ -11,6 +11,7 @@
 		"probe:disk-revision": "node scripts/probe-disk-revision.mjs",
 		"probe:resource-fields": "node scripts/probe-resource-fields.mjs",
 		"check:i18n": "node scripts/check-i18n.mjs",
+		"check:scenarios": "node scripts/check-scenarios.mjs",
 		"check:bundle": "node scripts/check-bundle.mjs",
 		"test": "node test.config.mjs",
 		"test:force-fencing": "node test.config.mjs --force-fencing",

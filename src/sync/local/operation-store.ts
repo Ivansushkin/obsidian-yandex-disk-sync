@@ -1,5 +1,6 @@
 import type {
 	PendingMutation,
+	PendingUpload,
 	PendingMutationType,
 	PendingPhysicalAction,
 	PendingPhysicalActionOrigin,
@@ -38,6 +39,24 @@ export class LocalOperationStore {
 	private pendingMutations: PendingMutation[] = [];
 	private pendingPhysicalActions: PendingPhysicalAction[] = [];
 	private nextMutationSeq = 1;
+	private readonly uploads = new Map<string, PendingUpload>();
+
+	hasPendingUploads(): boolean {
+		return this.uploads.size > 0;
+	}
+	getPendingUploads(): PendingUpload[] {
+		return Array.from(this.uploads.values(), (value) =>
+			structuredClone(value),
+		);
+	}
+
+	stageUpload(value: PendingUpload): void {
+		this.uploads.set(value.id, structuredClone(value));
+	}
+
+	retireUpload(id: string): void {
+		this.uploads.delete(id);
+	}
 
 	constructor(deviceId: string) {
 		this.deviceId = deviceId;
@@ -265,11 +284,14 @@ export class LocalOperationStore {
 	}
 
 	/**
-	 * Convert a full-sync-covered put into a watermark-only FIFO mutation.
+	 * Retire a superseded intent without creating a gap in the device sequence.
 	 */
-	replacePutWithNoop(id: string): PendingMutation | undefined {
+	replaceWithNoop(
+		id: string,
+		type: PendingMutationType,
+	): PendingMutation | undefined {
 		const mutation = this.pendingMutations.find(
-			(candidate) => candidate.id === id && candidate.type === "put",
+			(candidate) => candidate.id === id && candidate.type === type,
 		);
 		if (!mutation) {
 			return undefined;
@@ -279,7 +301,7 @@ export class LocalOperationStore {
 		mutation.resourceKind = undefined;
 		mutation.sha256 = undefined;
 		mutation.baselineSha256 = undefined;
-		logger.debug("Pending put settled as no-op", {
+		logger.debug("Pending mutation settled as no-op", {
 			mutationId: mutation.id,
 			mutationSeq: mutation.seq,
 			baseRevision: mutation.baseRevision,

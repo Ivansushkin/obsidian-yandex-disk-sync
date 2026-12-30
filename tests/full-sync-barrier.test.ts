@@ -8,6 +8,13 @@ import {
 	RemoteIndexRolledBackError,
 	type IndexManager,
 } from "../src/sync/canonical/manager";
+import { computeSha256 } from "../src/utils/hash-utils";
+import {
+	bytes,
+	managedDevices,
+	MemoryDisk,
+	type SavedDevice,
+} from "./helpers/sync-flow";
 import { SyncEngine } from "../src/sync/engine";
 import { classifySyncError } from "../src/sync/errors";
 import { logger } from "../src/utils/logger";
@@ -57,6 +64,8 @@ class FullSyncIndexFake extends MemoryIndex {
 			return await this.readCanonicalIndex();
 		};
 		return Object.assign(read, {
+			assertUnchanged: async () =>
+				assert.fail("Unexpected initial receive in full sync barrier"),
 			close: () => {},
 			assertCurrent: assertActive,
 			load: async () => {
@@ -202,6 +211,112 @@ test("full settles stale watcher work and FIFO puts with only required canonical
 			assert.equal(index.index.appliedMutationSeq["device-a"], 1);
 		}
 	}
+});
+
+test("late Vault notifications preserve a downloaded successor and real edits", async (t) => {
+	const make = managedDevices(t);
+	const disk = new MemoryDisk();
+	const a = make(disk, "a", null);
+	const b = make(disk, "b", null);
+	const path = "note.md";
+	a.vault.put(path, bytes("base"));
+	await a.full();
+	await b.full();
+	b.start();
+	const emit = b.vault.emit.bind(b.vault);
+	const late: Array<() => void> = [];
+	b.vault.emit = (name, ...args) => {
+		if (name === "delete" || name === "modify") {
+			late.push(() => emit(name, ...args));
+			return;
+		}
+		emit(name, ...args);
+	};
+	a.vault.put(path, bytes("edited"));
+	await a.full();
+	await b.full();
+	late.shift()!();
+	assert.deepEqual((await b.saved()).pendingWatcherEvents, []);
+	a.vault.remove(path);
+	await a.full();
+	await b.full();
+	b.vault.emit = emit;
+	a.vault.put(path, bytes("restored"));
+	await a.full();
+	await b.full();
+	const delayedDelete = late.shift()!;
+	delayedDelete();
+	delayedDelete();
+	assert.deepEqual((await b.saved()).pendingWatcherEvents, []);
+	// A previous build may already have persisted the same late notification.
+	const saved = b.crash();
+	saved.pendingWatcherEvents.push(
+		fileEvent("late", path, {
+			action: "delete",
+			...b.engine.getWatcherCausalContext(),
+		}),
+	);
+	b.vault.put(path, bytes("offline edit"), false);
+	a.vault.put(path, bytes("peer edit"));
+	await a.full();
+	const restarted = make(disk, "b", null, b.vault, saved);
+	assert.equal((await restarted.full()).conflicts, 1);
+	const copy = Object.keys((await restarted.canonical()).files).find((key) =>
+		key.startsWith("note_conflict_"),
+	);
+	assert.ok(copy);
+	await restarted.assertSettled({
+		[path]: "peer edit",
+		[copy]: "offline edit",
+	});
+	restarted.start();
+	restarted.vault.remove(path);
+	await restarted.drain();
+	await a.full();
+	await a.assertSettled({ [copy]: "offline edit" });
+});
+
+test("a deferred exact delete cannot replay over a recreation after restart", async (t) => {
+	const make = managedDevices(t);
+	const disk = new MemoryDisk();
+	let a = make(disk, "a", null);
+	a.vault.put("a.md", bytes("base"));
+	a.vault.put("b.md", bytes("old"));
+	await a.full();
+	a.vault.put("a.md", bytes("edited"));
+	a.index.enqueueMutation("put", "a.md", {
+		...a.engine.getWatcherCausalContext(),
+		sha256: await computeSha256(bytes("edited")),
+		baselineSha256: await computeSha256(bytes("base")),
+	});
+	a.settings.debounceDelay = 60000;
+	a.start();
+	a.vault.remove("b.md");
+	await a.stop();
+	a.vault.put("b.md", bytes("recreated"));
+
+	let beforeAck: SavedDevice | undefined;
+	a = make(disk, "a", null, a.vault, a.lastSaved(), {}, (snapshot) => {
+		if (
+			snapshot.pendingWatcherEvents.length &&
+			!snapshot.pendingMutations.length
+		) {
+			beforeAck = snapshot;
+		}
+	});
+	await a.full();
+	await a.assertSettled({ "a.md": "edited", "b.md": "recreated" });
+	assert.ok(beforeAck);
+	const watermark = (await a.canonical()).appliedMutationSeq.a;
+	a.crash();
+	const b = make(disk, "b", null);
+	await b.full();
+	b.vault.put("b.md", bytes("peer"));
+	await b.full();
+	a = make(disk, "a", null, a.vault, beforeAck);
+	await a.full();
+	await a.assertSettled({ "a.md": "edited", "b.md": "peer" });
+	assert.equal((await a.canonical()).appliedMutationSeq.a, watermark);
 });
 
 test("encryption preflight rejects active canonical maintenance before filesystem work", async () => {

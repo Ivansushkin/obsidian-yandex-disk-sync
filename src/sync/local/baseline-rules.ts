@@ -1,5 +1,16 @@
 import type { FileMetadata, PendingMutation } from "../../types";
 
+/** Compare logical content across epochs, where revisions are unrelated. */
+export function sameLogicalState(
+	a?: FileMetadata | null,
+	b?: FileMetadata | null,
+): boolean {
+	return (
+		(a && !a.deleted ? a.sha256 : null) ===
+		(b && !b.deleted ? b.sha256 : null)
+	);
+}
+
 /**
  * Compare local plaintext content with the last confirmed device baseline.
  */

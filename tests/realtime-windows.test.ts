@@ -198,6 +198,41 @@ for (const encrypted of [false, true]) {
 	});
 }
 
+test("realtime edits hand an externally changed file to one full without overwriting it", async (t) => {
+	const make = managedDevices(t);
+	for (const changed of [false, true]) {
+		const a = make(new MemoryDisk(), "a", null);
+		a.vault.put("note.md", bytes("base"));
+		await a.full();
+		await a.client.uploadFile("vault/note.md", bytes("external"));
+		let requests = 0;
+		const done = new Promise<void>((resolve, reject) => {
+			a.watcher.setFullSyncRequestCallback(async () => {
+				requests++;
+				await a.full().then(() => resolve(), reject);
+			});
+		});
+		a.settings.debounceDelay = 60000;
+		a.start();
+		a.vault.put("note.md", bytes(changed ? "local" : "base"));
+		await a.drain();
+		assert.deepEqual(
+			await a.client.downloadFile("vault/note.md"),
+			bytes("external"),
+		);
+		await done;
+		assert.equal(requests, 1);
+		assert.deepEqual(a.watcher.getDeferredEvents(), []);
+		assert.deepEqual(
+			[...a.vault.files.entries()]
+				.filter(([path]) => a.adapter.shouldSync(path))
+				.map(([, v]) => new TextDecoder().decode(v))
+				.sort(),
+			changed ? ["external", "local"] : ["external"],
+		);
+	}
+});
+
 test("realtime byte windows isolate oversized files and rehash changed-size reads", async (t) => {
 	const device = managedDevices(t);
 	const disk = new MemoryDisk();

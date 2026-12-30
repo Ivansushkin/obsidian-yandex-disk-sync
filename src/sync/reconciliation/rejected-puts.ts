@@ -3,12 +3,7 @@ import { logger } from "../../utils/logger";
 import { joinPath } from "../../utils/path-utils";
 import { matchesPhysicalResourceFingerprint } from "../../utils/resource-fingerprint";
 import * as fileOperations from "../files/operations";
-import { saveRemoteIndexBestEffort } from "./commits";
-import {
-	assertRetainedConflictCopy,
-	preserveLocalConflictCopy,
-	uploadCausalConflictCopy,
-} from "./conflict-settlement";
+import { retainConflictVersion } from "./conflict-settlement";
 import type { Dependencies as ReconciliationDependencies } from "./context";
 export type Dependencies = Pick<
 	ReconciliationDependencies,
@@ -35,7 +30,7 @@ export async function cleanupRejectedUploads(
 			await preserveRejectedConcurrentPut(deps, rejected.path);
 			continue;
 		}
-		if (deps.vaultAdapter.fileExists(rejected.path)) {
+		if (await deps.vaultAdapter.fileExists(rejected.path)) {
 			deps.indexManager.enqueuePhysicalAction(
 				"delete-local",
 				rejected.path,
@@ -92,35 +87,16 @@ async function preserveRejectedConcurrentPut(
 	deps: Dependencies,
 	path: string,
 ): Promise<void> {
-	if (!deps.vaultAdapter.fileExists(path)) {
+	if (!(await deps.vaultAdapter.fileExists(path))) {
 		return;
 	}
 	const localContent = await deps.vaultAdapter.readFile(path);
 	const localSha256 = await computeSha256(localContent);
 	const currentCanonical = await deps.indexManager.readCanonicalIndex();
-	const conflictPath = await preserveLocalConflictCopy(
+	await retainConflictVersion(
 		deps,
 		path,
 		localContent,
-	);
-	const retained = currentCanonical.files[conflictPath];
-	if (!retained || retained.deleted || retained.sha256 !== localSha256) {
-		const mutation = await uploadCausalConflictCopy(
-			deps,
-			conflictPath,
-			localContent,
-		);
-		if (!(await saveRemoteIndexBestEffort(deps))) {
-			throw new Error(`Could not commit conflict copy for ${path}`);
-		}
-		if (mutation) {
-			deps.indexManager.confirmMutation(mutation.id);
-		}
-	}
-
-	await assertRetainedConflictCopy(
-		deps,
-		conflictPath,
 		localSha256,
 		currentCanonical.epoch,
 	);

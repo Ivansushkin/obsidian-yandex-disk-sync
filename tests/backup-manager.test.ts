@@ -110,7 +110,7 @@ function createManager(
 		encryptionProfileId: "hardened" as const,
 	};
 	const vault = {
-		getAllSyncableFiles: () => [{ path: "note.md" }],
+		listSyncablePaths: async () => ["note.md"],
 		readFile,
 	} as unknown as VaultAdapter;
 	return {
@@ -190,6 +190,46 @@ test("logging changes preserve an admitted backup download but connection change
 	}
 });
 
+test("manual ZIP and digest use the selected physical tree even without Vault events", async (t) => {
+	const disk = new MemoryDisk();
+	const d = managedDevices(t)(disk, "archive", null);
+	const manager = new BackupManager(d.client, d.adapter, d.settings);
+	const path = "dir/.aux/file.bin";
+	const lookup = d.vault.getAbstractFileByPath.bind(d.vault);
+	d.vault.getAbstractFileByPath = (p) =>
+		p.includes("/.") ? null : lookup(p);
+	d.vault.put("note.md", bytes("note"));
+	d.vault.put(path, bytes("a"));
+	const staged = `${d.vault.configDir}/plugins/yandex-disk-sync/incoming/owner/${crypto.randomUUID()}.part`;
+	d.vault.put(staged, bytes("incomplete"));
+	const off = await manager.createBackup();
+	d.vault.put(path, bytes("b"));
+	assert.equal(
+		(await manager.createBackup()).snapshotDigest,
+		off.snapshotDigest,
+	);
+	d.settings.syncPatterns = ["**", "dir/.aux"];
+	d.settings.excludePatterns = ["dir/.aux/cache"];
+	d.vault.put("dir/.aux/cache/skip.bin", bytes("private"));
+	const explicit = await manager.createBackup();
+	const selected = disk.files.get("vault/.backup/" + explicit.backupName)!;
+	const entries = unzipSync(new Uint8Array(selected));
+	assert.deepEqual(entries[path], new Uint8Array(bytes("b")));
+	assert.equal(entries["dir/.aux/cache/skip.bin"], undefined);
+	d.settings.syncHiddenFiles = true;
+	const on = await manager.createBackup();
+	assert.equal(on.snapshotDigest, explicit.snapshotDigest);
+	assert.equal(on.fileCount, 2);
+	const archive = disk.files.get("vault/.backup/" + on.backupName)!;
+	const files = unzipSync(new Uint8Array(archive));
+	assert.equal(files[staged], undefined);
+	assert.deepEqual(files[path], new Uint8Array(bytes("b")));
+	d.vault.put(path, bytes("c"));
+	assert.notEqual(
+		(await manager.createBackup()).snapshotDigest,
+		on.snapshotDigest,
+	);
+});
 test("Force backup proof binds the exact logical and remote snapshots", async () => {
 	let localContent = "local-a";
 	const { client, manager } = createManager(
@@ -231,6 +271,19 @@ test("Force local archives raw remote bytes and blocks purge after archive subst
 		`${config}/plugins/yandex-disk-sync/manifest.json`,
 		bytes("protected plugin"),
 	);
+	const protectedDirs = [
+		"vault/.other/yandex-disk-sync",
+		"vault/.other/Plugins/OBSIDIAN-Yandex-Disk-Sync",
+		"vault/CUSTOM-CONFIG/Yandex-Disk-Sync",
+	];
+	disk.folders.add("vault/.other");
+	disk.folders.add("vault/.other/Plugins");
+	disk.folders.add("vault/CUSTOM-CONFIG");
+	for (const dir of protectedDirs) {
+		disk.folders.add(dir);
+		disk.files.set(`${dir}/synthetic.txt`, bytes("protected"));
+	}
+	disk.files.set("vault/.other/settings.json", bytes("keep"));
 	const deps = {
 		...owner,
 		persist: async () => {},
@@ -244,6 +297,17 @@ test("Force local archives raw remote bytes and blocks purge after archive subst
 		owner.settings,
 	);
 	const password = "synthetic-force-archive-password";
+	const protectedReads: string[] = [];
+	disk.beforeRequest = async (method, _, path) => {
+		if (
+			method === "GET" &&
+			protectedDirs.some(
+				(dir) => path === dir || path.startsWith(dir + "/"),
+			)
+		) {
+			protectedReads.push(path);
+		}
+	};
 	const result = await owner.index.withForceScope(plan.recovery, () =>
 		backup.createRemoteSnapshotBackup(password, undefined, true),
 	);
@@ -254,6 +318,16 @@ test("Force local archives raw remote bytes and blocks purge after archive subst
 			result.snapshotDigest,
 	);
 	const path = `vault/.backup/${result.backupName}`;
+	assert.equal(
+		await captureRemoteRawDigest(
+			owner.client,
+			"vault",
+			owner.vault.configDir,
+		),
+		result.snapshotDigest,
+	);
+	disk.beforeRequest = undefined;
+	assert.deepEqual(protectedReads, []);
 	const archive = disk.files.get(path);
 	assert.ok(archive);
 	const { header, content } = await openBackupEnvelope(archive, password);
@@ -266,6 +340,7 @@ test("Force local archives raw remote bytes and blocks purge after archive subst
 			.sort(),
 		[
 			"remote-raw/.obsidian-sync-index.json",
+			"remote-raw/.other/settings.json",
 			"remote-raw/old/destination.md",
 			"remote-raw/source.md",
 		],

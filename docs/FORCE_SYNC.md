@@ -1,221 +1,170 @@
 # Direct Force replacement
 
-## User contract
+A confirmed Force copies the selected physical source to final paths, including
+empty folders, and rebuilds the canonical index in a fresh epoch. Previous
+index history, tombstones and queues cannot choose the winner. A verified empty
+selection can clear the selected destination after explicit confirmation.
+Missing roots, incomplete reads and authentication errors cannot authorize that.
 
-Force replaces the selected destination with the chosen readable source, directly
-at final paths. Both directions use the shared protected-path rules, current
-include/exclude patterns and the Obsidian configuration switch. Hidden files and
-empty directories participate only within that selection. A successfully read
-empty selection clears only selected destination files after explicit confirmation.
-A missing remote root is unavailable, not empty.
+**Avoid concurrent replacements.** Force requires no peer shutdown and provides
+no server fencing. A request already dispatched by another device can land
+after verification. Local guards, exclusive creation and signed URLs cannot
+prevent that loss. Force creates no remote staging, leases, locks, MOVE operations
+or protective/conflict copies. Remote deletion is permanent. Local deletion
+uses Obsidian's preference, which can also be permanent.
 
-Protected paths, excluded files, root .trash, .backup and this plugin's
-credentials/state/logs are preserved and never treated as payload. Existing excluded remote copies are
-not silently cleaned up. Canonical, manifest and old root locks are managed as
-service metadata through their existing owners. Nested protected service names
-also follow shared path-utils policy.
+## Prepare and confirm
 
-Force creates no payload staging, locks, leases, MOVE operations or protective
-copies. Local deletion follows the Obsidian preference, including permanent
-deletion when configured. Remote deletion is permanent. The optional archive is
-written before replacement. The root .trash is outside the sync selection in
-both directions, including older remote copies and case variants. Plaintext
-Force stops before writes if a retired subtree could be encrypted trash and
-its paths cannot be classified safely. In either direction, a surviving raw
-object that still requires the previous encryption receipt blocks preparation
-before the index is replaced.
+[ForceSyncController](../src/sync/workflows/force-controller.ts) owns one dialog
+and reservation from read-only preparation through result. Duplicate clicks
+share it. Password retry, direction, paths, count, encryption, filters, preserved
+exceptions and any empty-source warning precede destructive confirmation.
+Only a confirmed plan for this direction can enter the engine.
 
-## Direction and encryption
+[Archive](BACKUP.md) defaults off. If selected, verify the previous destination
+before reset, including user files outside the replacement filters. Failure
+offers retry, uncheck or cancel in the dialog. Closing during preparation or
+archiving cancels replacement and waits for admitted work. Once replacement
+starts, closing only hides progress. Unload or connection revocation stops new
+writes, including retries. The indicator tracks the operation through persistence.
 
-Local to Disk uses actual selected local bytes and inventories the destination
-without reading old user contents or trusting old canonical history. A valid
-existing encrypted destination requires its verified password to classify logical
-paths safely. Keeping encryption reuses that codec/salt so excluded ciphertext
-remains readable. New encrypted destinations receive fresh hardened parameters.
-Disabling encryption is blocked before writes if excluded encrypted resources
-would lose their codec; use the dedicated encryption settings first. Corrupt or
-unsupported destination manifests cannot authorize a scoped purge. Output mode
-still follows local settings; the canonical is rebuilt with a fresh Force epoch.
+[prepareForceReplacement and scanSource](../src/sync/workflows/force-replacement.ts)
+validate the source independently of ordinary startup admission.
 
-Disk to local reads the physical remote tree, not old canonical history.
-Before deleting anything locally it reads every selected source and authenticates
-encrypted paths/content when a valid manifest exists. A valid manifest is preserved.
-A missing manifest selects plaintext, including empty sources and devices with stale
-local encryption settings. Names and bytes are then copied as ordinary files; Force
-does not reconstruct lost encryption parameters. A corrupt/unsupported manifest or
-failed manifest request blocks preparation rather than selecting plaintext. A late
-404 after manifest metadata was found is a read failure, not proof of absence.
-The selected source mode is checked again around the final pre-purge source scan;
-a changed manifest or read failure stops replacement before local deletion.
-Raw excluded/protected directories are pruned before decryption. Candidate encrypted
-names are decoded first, then logical filters select which contents may be read.
-A .agents directory is excluded only by actual user settings; the configured
-Obsidian directory follows its switch. Neither name is hardcoded as extra protection.
-An undecodable directory is left on Disk and omitted from the replacement only
-if a complete, unfiltered raw listing proves it has no file descendants. This
-covers empty trees retained by encryption cleanup. Force repeats this check
-before local purge. A file anywhere in the subtree, an undecodable selected file,
-or a failed listing stops replacement. There is no plaintext fallback. The
-indicator shows preparation failed instead of retaining 0/N.
-Existing local paths unavailable through the Vault tree are preserved. A parent
-folder with such a descendant is cleaned only through eligible children. An
-existing raw-only directory can contain new files at the same path. An exact
-raw-only file is accepted only when its SHA-256 matches the verified source.
-Incompatible types, portable name collisions, and different bytes block preparation.
-An unreadable source, impossible portable name or file occupying a preserved plugin
-ancestor stops preparation without clearing the destination.
-Remote user bytes are not replaced; the index is rebuilt from the actual source
-and old service locks are removed. Local files are decrypted. Configuration
-replacement requires an Obsidian restart to apply application/plugin settings.
+|          | Device → Disk (`from_local`)                                                                                                                                                                                            | Disk → device (`from_remote`)                                                                                                                                                                                                                  |
+| -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Source   | Read selected local files. A physical listing that omits a selected Vault entry fails. A missing destination root can be created.                                                                                       | Require a readable remote root. Check names and portable collisions before contents. Authenticate selected files. Keep remote user bytes and install plaintext locally.                                                                        |
+| Manifest | Authenticate old encrypted names even with a corrupt index. Output follows local settings. Reuse an existing codec and salt when keeping encryption. Only a new encrypted destination gets fresh `hardened` parameters. | A valid manifest determines the codec. Preserve stable settings. Confirmed absence selects plaintext names and bytes even with stale local encryption settings. Lost parameters cannot be reconstructed.                                       |
+| Blockers | Refuse codec removal that strands excluded ciphertext. Use the dedicated [encryption workflow](E2E_ENCRYPTION.md) to change modes.                                                                                      | Preserve objects outside the Vault tree. A raw-only directory can accept children. An existing raw-only file requires identical SHA-256. Conflicting types, names or bytes stop preparation. Restart Obsidian to apply replaced configuration. |
 
-Both directions preserve the remote root itself and its backup subtree. The local
-root is also retained. Source is pre-read without retaining vault-sized buffers;
-this is not an immutable snapshot. Transfers record the bytes actually read.
-Later changes are handled by ordinary sync, not by a rollback or conflict dialog.
+Both directions reject corrupt, unsupported or unreadable manifests, including
+a 404 after observing manifest metadata. Stop if retained bytes need an earlier
+encryption receipt or retired encrypted trash cannot be classified safely.
 
-For Disk to local, Force classifies paths and checks collisions before reading
-file contents. Preparation, confirmed validation and copy prefetch group small
-files into windows of up to 20 reads within the configured concurrency. Other
-files share windows of up to four reads and an estimated 8 MiB. An oversized
-file or a file of unknown size is read alone. Before copying, Force refreshes
-sizes for the next window and regroups it when needed. The same metadata and
-read budget carry into stable download. A file can grow after the observation,
-so the estimate is not a bound on actual memory. Validation stops at a failed
-window and waits for its admitted reads to settle before returning the error.
+- Freeze configuration directory, include/exclude patterns and hidden rules on
+  both sides. With `hiddenPatternMode: "explicit"`, explicit hidden includes
+  override the switch and exclusions win. Older snapshots keep their original
+  meaning. Traversing an ancestor grants no right to remove it.
+- [Shared path rules](../src/utils/path-utils.ts) protect both roots, root
+  `.trash` including case variants, `.backup`, plugin storage and service paths.
+  Only root lock **files** with a nonempty suffix qualify for lock cleanup,
+  including on retry. Nested names, directories and the bare prefix do not.
+- Skip protected and excluded raw paths before decoding, then apply logical
+  filters. Skip an undecodable directory on Disk only when a complete unfiltered
+  raw traversal proves it has no file descendants. Repeat before purge.
+- Recheck source mode around the confirmed scan. Changed bytes at the same path
+  can enter the plan. **Losing a confirmed file or directory before reset stops
+  the run.** A smaller or empty selection requires new confirmation. Reads do
+  not freeze the source for the rest of the operation.
+
+## Reset once, resume individual actions
+
+[force-state.ts](../src/sync/workflows/force-state.ts) validates the local
+`direct-v1` checkpoint. [applyForceReplacement](../src/sync/workflows/force-replacement.ts)
+persists the operation ID, epoch, source digest, directories, remaining actions
+and `force-safety-v1` before destructive work. Safety binds the selection,
+original manifest hash, installation and narrowing flags, and observed targets
+by side, logical/raw path, type and file SHA-256. Download old raw bytes if Disk
+omits the hash, even without an archive. When archiving, compare deletion targets
+with the verified snapshot before saving the plan.
+
+1. **Reset.** A saved `originalCanonicalFingerprint` may authorize one initial
+   reset. Verify device, operation, epoch, root, source digest and directories,
+   selection, requested archive, manifest, locks and original index hash or
+   vacant slot. Persist consumption **before** dispatch. Create the first marker
+   exclusively. A crash after consumption requires the matching marker even if
+   the request never arrived. Never repeat the reset.
+2. **Purging.** Verify root, manifest, epoch, device and own Force marker before
+   continuing. Expand subtree removal into original descendants, check file
+   type and hash before DELETE, and remove empty directories bottom up.
+   Confirmed absence retires a delete. Changed remote targets, type changes
+   and failed reads retain affected actions. Late local work narrows deletions
+   to unaffected strict descendants. Preserve nonempty parents.
+3. **Copying.** Defer mkdir and copy where a pending deletion intersects.
+   Recheck vacancy, ancestors and portable aliases, including raw-only objects.
+   Never remove a new blocker implicitly. A hidden local creation uses a
+   verified temporary file in the plugin's incoming directory. Preserve late
+   local edits for ordinary sync, using verified source metadata as baseline.
+   Save verified outcomes before counting them or publishing partial progress.
+   A failed save leaves the path pending even if bytes arrived.
+4. **Publishing.** When no actions remain, install the matching manifest or
+   verify absence for plaintext. Skip DELETE for an absent manifest and
+   check again. Save `stage: "publishing"` before the final index PUT.
+
+A definite per-path failure allows independent transfers to continue. An
+unresolved PUT or loss of ownership stops new writes. Partial publication
+retains `maintenance.kind: "force"` with empty `cleanup`. The local checkpoint
+owns the remaining work. No failure or deferral grants success or epoch ACK.
+
+### Source disappears during copying
+
+`confirmForceSourceAbsent` requires repeated observations of a missing file or
+directory at the exact path, with a readable local root or the same remote
+root ID. Invalid metadata, read drift or decryption failure keeps the action
+pending. Save confirmed absence by removing the obsolete transfer and updating
+the digest. For device → Disk, first inspect any existing upload. If the local
+source vanished, accept only remote bytes matching the saved source hash and
+include them in canonical. A mismatch or unverified write remains pending.
 
 ## Publication and recovery
 
-IndexManager.publishDirectForceCanonical is the explicit exception to canonical
-exclusive-MOVE transactions. It validates and encodes the new index, optionally
-deletes the old canonical, uploads directly to its final raw name and verifies
-read-back. It does not inspect old logical history. New bytes remain subject to
-verification; missing source bytes or failed requests are never reported as success.
+[IndexManager](../src/sync/canonical/manager.ts) delegates to
+[ForcePublication](../src/sync/canonical/force-publication.ts), which validates, encodes,
+directly replaces and verifies the final raw canonical path. This bypasses
+ordinary exclusive MOVE. Carry forward applicable overwrite intents only for
+included files. Device → Disk may drop exact unused or refused reservations
+from this device in the same root and prior epoch. Keep ambiguous and compacted
+evidence.
 
-A local checkpoint retains existing Force fields plus direct:
-format direct-v1, config directory, stage (purging, copying, publishing),
-source directories and remaining deletions/transfers. Optional local
-`watcherBoundary` stores ID/signature pairs; older checkpoints retain cutoff IDs.
-Remote markers and physical-action schemas are unchanged: frozen selection is ephemeral until confirmation; applying checkpoints
-already contain explicit selected sources/deletes, so recovery never recomputes or
-widens them under new settings. Filter changes before applying invalidate the plan.
-Older unfiltered direct-v1 remainders retain their admitted explicit actions; a new
-scoped Force requires confirmation. Canonical maintenance keeps
-kind force with the current semantic markers and existing phases; its cleanup
-array is empty because direct deletion does not use fingerprint-fenced actions.
-Passwords remain exclusively in local plugin data.
+Manual, startup and scheduled full resume before ordinary merge. Realtime waits.
+Resume with the same operation and epoch, without another archive or completed
+purge. Verify the saved digest, codec, root, selection and authority again.
 
-Existing checkpoints without direct retain their old interpretation. They are
-not automatically widened to a full purge. A newly confirmed Force replaces them.
-A direct remainder that would delete root .trash or unavailable local objects
-requires a newly confirmed plan. Older remainders can also require confirmation when the
-former codec is gone and a pending name could be encrypted trash.
-Missing old completion still normalizes to null through the existing loader.
-Downgrading with a direct checkpoint is unsupported.
+| Restart observation                                                          | Permitted action                                                                                                                                                                     |
+| ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Old scoped operation, unconfirmed `prepared` state or newly protected action | Require a new confirmed plan. Never widen old actions. Without safety evidence, only local completion of a proven publication is possible. Restore a changed selection or reconfirm. |
+| [Pending PUT](LOCAL_REPLACEMENT_RECOVERY.md)                                 | First check the exact physical bytes. Only one outstanding final canonical PUT may use the successor rule below.                                                                     |
+| No outstanding PUT, own maintenance                                          | Resume remaining work or finish publication.                                                                                                                                         |
+| Verified final index or later ordinary revision in the same epoch            | Finish locally using the files copied by Force. A resuming full can then receive the later revision.                                                                                 |
+| Foreign epoch, active successor or ambiguous observation                     | Pause. After verifying a completed foreign generation, the user may explicitly retire the suspended task, keeping offline edits and queues for ordinary full.                        |
 
-One coordinator and persistence flow remain. Preparation is read-only; the
-confirmed source is read again before initial deletion. The checkpoint is saved
-before destructive work. After deletion starts, each independent failure is
-recorded while other actions continue. Completed actions are retired durably.
-A pending deletion defers file copies and directory creation at intersecting
-destination paths. Other transfers continue. Retrying an older checkpoint
-requeues completed copies under the subtree before that deletion runs again.
-Before each remote DELETE attempt, Force reads the type at that path. A
-confirmed 404 retires the action. A file/directory type change or failed read
-keeps it pending, preserves the replacement object and allows independent
-transfers to continue.
-A remote copy window settles its reads before applying the files in order.
-Local writes, verification and copy checkpoints run one at a time. A failed copy
-checkpoint leaves that path pending, even when the local write already succeeded.
-A continuation never repeats the completed broad purge. Late local edits narrow a
-pending purge to unaffected descendants; each narrowing strictly descends and cannot
-requeue its own parent. New files and edited paths are retained for ordinary sync.
-Verified source metadata remains the baseline when a late local edit prevents copying. Copy/mkdir never implicitly
-delete new file/folder blockers; only explicit pending deletes authorize removal.
-On restart, portable name and type checks compare the remaining targets and their
-ancestors with local objects outside the Vault tree. Two retained names can
-differ only by case when no target intersects them.
-New blockers retain the remainder and require resolving the collision or confirming
-a newly prepared Force. Even raw-pruned encrypted exclusions block codec removal.
+`confirmForceSuccessor` requires `direct-v1`, phase `cleanup`, stage `publishing`,
+completed reset, no actions or completion receipt, and matching device, task,
+path, root and epoch. Check source digest, codec, manifest and absence of locks.
+Only a strictly later revision without maintenance proves advancement beyond
+the final PUT. Different bytes at the same revision or an active marker do
+not. This retires only that transport entry.
 
-Ordinary manual, startup and scheduled full sessions resume a direct checkpoint
-before normal admission/merge. If the remainder cannot finish, the session reports
-the concrete failure or a deferred concurrent change, with no success or epoch ACK.
-Force retires a missing source only after verifying the same readable root and
-repeatedly observing a 404 or a directory at the exact path. Invalid metadata
-keeps the file pending. Later deletion is ordinary work. If a previous transfer left destination bytes, recovery verifies their source hash and includes them in canonical before retiring the pending transfer. Read,
-authentication and decryption errors never prove absence.
-Force saves the publishing checkpoint with an empty remainder before uploading
-the final index. After a lost upload response, Force can confirm the write by
-reading back the exact bytes. An unconfirmed write leaves the checkpoint pending.
-Before sending the final index again, recovery checks the root, manifest and
-canonical. Its own active maintenance can finish the publication. An already
-published final index or a later ordinary revision in the same epoch needs
-only local completion. The local baseline describes the
-files copied by Force. The public Force session persists that baseline. A full
-session that resumes Force may then receive and acknowledge a later revision. A foreign epoch,
-active successor maintenance or ambiguous read leaves recovery pending.
+Successful persistence installs the baseline, clears pre-Force work and the
+checkpoint, and acknowledges only unchanged covered watcher signatures
+(legacy cutoff IDs remain readable). Preserve later events and explicit pause.
+No extra full is required for Force success. Missing legacy completion loads
+as null. Downgrade during recovery is unsupported.
 
-Realtime does not operate on a pending replacement. Successful cutover clears old
-causal work and only unchanged covered watcher signatures, preserves later work, installs the new
-baseline and clears the checkpoint. A post-Force ordinary full is not a success
-prerequisite. Ordinary filters apply again without turning out-of-scope canonical
-entries into deletions.
+## Receiving a completed Force on another device
 
-## Confirmation and results
+[Ordinary full](../src/sync/workflows/full.ts) checks the new epoch and
+encryption before replay. When offline decisions are required, accept receives
+Disk with ordinary protection, preserve applies the offline delta, and later
+leaves work unacknowledged. Replan saved `force-reset` removals before touching
+late edits. Removing a stale local file must never publish a tombstone against
+a recreation on Disk. Excluded files stay outside replacement.
 
-One modal opens before source reads and stays through preparation, password entry,
-destructive confirmation, optional archive, replacement and result. Preparation is
-read-only and reports actual verified objects; password candidates are checked in
-that same modal and never appear in published state. Wrong passwords can be retried;
-manifest/source failures offer retry or cancel without authorizing replacement.
-A spinner accompanies the source-checking message until password entry,
-confirmation, an error or the final result replaces it. Reduced-motion preferences
-disable the animation while retaining the status text.
+## Checks
 
-After successful source verification the modal shows direction, actual paths, count,
-source/output encryption, applied filters, preserved exceptions and an explicit
-empty-source warning. Remote encryption is distinguished from decrypted local files.
-The archive toggle and action buttons stay in a fixed footer; only the description
-scrolls. Plain paragraphs group source details and consequences without separate
-decorative panels. Archive controls have a distinct gap before the action row.
-The shared indicator shows progress without a duplicate modal status;
-failures and the final result remain in the dialog. Notification policy follows
-[the shared UI contract](ARCHITECTURE.md#диагностика-ui-и-проверки).
-Archive creation is off by default. Remote-to-local archives the entire local vault
-to remote .backup; local-to-remote archives the old remote contents. The existing
-archive encryption policy is unchanged. Only the explicit destructive button permits
-replacement. A chosen archive must be verified before clearing anything; errors stay
-in that modal, where the user can retry, uncheck the archive or cancel.
+Use [scenario IDs](SYNC_USER_SCENARIOS.md) with the following entry points.
 
-Cancel during preparation prevents later reads/writes after admitted work settles.
-Closing the modal during archiving cancels replacement and keeps the reservation
-until the archive request settles. After destructive confirmation and entry into
-replacement, closing the modal only hides it; the indicator retains progress
-through preparation, archive, purge, copies, canonical and local persistence.
-Activity stays in the selected direction button. Closing settings does not cancel
-a confirmed run; duplicate clicks share the active operation. Unload
-prevents further writes, including local writes after awaited downloads and directory
-checks. Cancellation before replacement preserves user data. Closing confirmation
-during archiving prevents replacement and retains the workflow reservation until
-the archive has settled. Successful durable completion restores automation readiness
-through the existing lifecycle guards without requiring an ordinary full.
-
-Results distinguish completed, partially completed (counts, errors, ordinary-sync
-retry), and not started. An intent is not a completion receipt. Failure after
-final publication retains finalization progress without replaying replacement.
-
-## Deliberate limits and validation
-
-Force does not require stopping other devices, wait for their leases or reject
-their newer fingerprints/epochs. Already sent foreign DELETE/PUT requests can
-change the result later. No server-fencing guarantee or automatic repair of every
-possible concurrent encryption corruption is made. The old fencing suite remains
-diagnostic, not a release requirement of this deliberately destructive contract.
-Ordinary sync retains its own safety rules.
-
-Functional tests use real codecs, algorithms, canonical writes and stores over a
-synthetic transport. See tests/direct-force.test.ts, the revised
-tests/force-replacement.test.ts, and TC-FORCE-REPLACE-01 in SMOKE_TESTS.md.
-A release still requires two actual Obsidian profiles against a disposable real
-Yandex Disk folder in plaintext/encrypted modes. This implementation does not
-constitute that manual evidence.
+- [direct-force](../tests/direct-force.test.ts) — `FORCE-DIRECT-001…011`,
+  `FORCE-DIRECT-017…019`, `FORCE-DIRECT-021…040`, `FORCE-DIRECT-041…045`.
+  For bounded read windows see
+  [parallelism](PARALLELIZATION.md) and `FORCE-DIRECT-031/032`.
+- [backup-manager](../tests/backup-manager.test.ts), [direct-force](../tests/direct-force.test.ts)
+  and [sync-user-flows](../tests/sync-user-flows.test.ts) — `FORCE-DIRECT-046…049`.
+- [force-replacement](../tests/force-replacement.test.ts) and
+  [concurrent-sync](../tests/concurrent-sync.test.ts) — `MULTI-012`,
+  `FORCE-DIRECT-008/012/017/050`, `CONCURRENT-005/008`.
+- [force-sync-controller](../tests/force-sync-controller.test.ts) —
+  `FORCE-DIRECT-016/019/022/023`. [Manual checks](SMOKE_TESTS.md) require
+  `TC-07` and `TC-FORCE-REPLACE-01` on two actual Obsidian profiles and a
+  disposable Disk root in plaintext and encrypted modes. The fencing suite
+  diagnoses concurrency limits and is outside this acceptance contract.

@@ -21,8 +21,8 @@ test("encryption rewrite never overwrites a colliding target path", async () => 
 	});
 
 	let verified = 0;
-	assert.deepEqual(
-		await encryptionRewrite.uploadPhysicalRewriteTarget(
+	await assert.rejects(
+		encryptionRewrite.uploadPhysicalRewriteTarget(
 			access,
 			"vault/raw",
 			new ArrayBuffer(1),
@@ -31,10 +31,10 @@ test("encryption rewrite never overwrites a colliding target path", async () => 
 				return { remoteFingerprint: "sha256:proven" };
 			},
 		),
-		{ remoteFingerprint: "sha256:proven" },
+		/already exists/,
 	);
 	assert.equal(attempts, 1);
-	assert.equal(verified, 1);
+	assert.equal(verified, 0);
 
 	const failed = deps(async () => {
 		throw new YandexApiError("locked", 423);

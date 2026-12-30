@@ -77,7 +77,7 @@ test("superseded puts become delete or no-op without FIFO gaps across reload", (
 		});
 		const replaced =
 			replacement === "noop"
-				? store.replacePutWithNoop(put.id)
+				? store.replaceWithNoop(put.id, "put")
 				: store.replacePutWithDelete(put.id);
 		assert.ok(replaced, replacement);
 		assert.equal(replaced.id, put.id, replacement);

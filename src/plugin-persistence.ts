@@ -12,15 +12,18 @@ import {
 	type PluginDataLoadResult,
 } from "./plugin-data-loader";
 import {
+	blocksReplacementSelection,
 	prepareSettingsPatch,
 	type UserSettingsPatch,
 } from "./settings-workflow";
+import { t } from "./i18n/index";
 import type { DeferredWatcherEvent } from "./sync/realtime/watcher";
 import type { RemoteObservation } from "./sync/contracts";
 import type { ForceRecovery } from "./sync/workflows/force-state";
 import type {
 	LocalSyncState,
 	PendingMutation,
+	PendingUpload,
 	PendingPhysicalAction,
 	YandexDiskSyncSettings,
 } from "./types";
@@ -30,13 +33,19 @@ export interface PluginData {
 	settings: YandexDiskSyncSettings;
 	localState: Partial<LocalSyncState> | null;
 	pendingMutations: PendingMutation[];
+	pendingUploads?: PendingUpload[];
 	pendingPhysicalActions: PendingPhysicalAction[];
 	pendingWatcherEvents: DeferredWatcherEvent[];
 	encryptionTransition: LocalEncryptionTransition | null;
 	forceRecovery: ForceRecovery | null;
 }
 
+// Obsidian may reload the module before the previous instance's last save settles.
+const VAULT_WRITES = Symbol.for("yandex-disk-sync:closing-writes");
+type StorageHost = { configDir: string; [VAULT_WRITES]?: Promise<void> };
+
 interface PersistencePorts {
+	vault(): StorageHost;
 	read(): Promise<unknown>;
 	save(data: PluginData): Promise<void>;
 	snapshot(): PluginData;
@@ -44,6 +53,7 @@ interface PersistencePorts {
 	publishAuthentication?(
 		authentication: AuthenticationSettings,
 		clearEncryptionPassword: boolean,
+		refresh: boolean,
 	): void;
 	connectionActivated(): void;
 	isUnloaded(): boolean;
@@ -53,6 +63,7 @@ interface PersistencePorts {
 /** Own the single device snapshot queue and invalidate stale work before reload. */
 export class PluginPersistence {
 	private tail: Promise<void> = Promise.resolve();
+	private closing = false;
 	private generation = 0;
 	private loaded = false;
 	private saveFailed = false;
@@ -96,9 +107,26 @@ export class PluginPersistence {
 		} while (tail !== this.tail);
 	}
 
-	/** Unload never retries a failed save, including a failure still in flight. */
+	/** Seal the queue and expose its settlement to a replacement instance on this vault. */
 	async saveOnUnload(): Promise<void> {
-		await this.enqueue({ unloading: true });
+		if (this.closing) {
+			return this.tail;
+		}
+		this.closing = true;
+		if (!this.generation) {
+			return;
+		}
+		const vault = this.ports.vault();
+		const save = this.enqueue({ unloading: true });
+		const tail = this.tail;
+		vault[VAULT_WRITES] = tail;
+		try {
+			await save;
+		} finally {
+			if (vault[VAULT_WRITES] === tail) {
+				delete vault[VAULT_WRITES];
+			}
+		}
 	}
 
 	/** Load and initialize identity before the first coherent migration save. */
@@ -109,8 +137,15 @@ export class PluginPersistence {
 		this.authenticationCommitted = false;
 		this.sensitiveLogoutCommitted = false;
 		const generation = ++this.generation;
+		const closing = this.ports.vault()[VAULT_WRITES];
+		if (closing) {
+			this.tail = Promise.all([this.tail, closing]).then(() => undefined);
+		}
 		await this.tail;
 		this.assertGeneration(generation);
+		if (this.closing) {
+			throw new Error("Plugin was unloaded before data load");
+		}
 		const loaded = loadPluginDataWithSource(
 			(await this.ports.read()) as PluginData | null,
 		);
@@ -179,7 +214,7 @@ export class PluginPersistence {
 		});
 	}
 
-	/** Activate this connection only after the successful full snapshot is durable. */
+	/** Persist manual admission before the first full, independently of its outcome. */
 	async completeManualSync(assertCurrent: () => void): Promise<void> {
 		this.requireLoaded();
 		await this.enqueue({ activateConnection: assertCurrent });
@@ -201,6 +236,9 @@ export class PluginPersistence {
 		};
 		observation?: RemoteObservation;
 	}): Promise<void> {
+		if (!unloading && this.closing) {
+			throw new Error("Plugin was unloaded before data save");
+		}
 		const generation = this.generation;
 		const persistence = this.tail.then(async () => {
 			if (unloading && !this.canSaveOnUnload) {
@@ -217,10 +255,18 @@ export class PluginPersistence {
 			authentication?.assertCurrent();
 			const current = this.currentData(observation);
 			if (patch) {
-				current.settings = prepareSettingsPatch(
-					current.settings,
-					patch,
-				).settings;
+				const draft = prepareSettingsPatch(current.settings, patch);
+				if (
+					blocksReplacementSelection(
+						draft,
+						current.localState?.replacementReceive?.scope ??
+							this.data?.localState?.replacementReceive?.scope,
+						this.ports.vault().configDir,
+					)
+				) {
+					throw new Error(t("notice.configuration_busy"));
+				}
+				current.settings = draft.settings;
 			}
 			if (activateConnection) {
 				current.settings = {
@@ -297,6 +343,7 @@ export class PluginPersistence {
 					captureAuthentication(snapshot.settings),
 					authentication.update.kind === "logout" &&
 						!authentication.update.preserveEncryptionPassword,
+					authentication.update.kind === "refresh",
 				);
 				this.saveFailed = false;
 			}

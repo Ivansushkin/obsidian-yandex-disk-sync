@@ -21,9 +21,18 @@ export async function runEncryptionTransitions(): Promise<void> {
 		"--out needs a fresh JSON path",
 	);
 	const rows = [];
-	for (const kind of ["enable", "disable", "rotate"] as const) {
+	const selections = ["default", "default-masks", "all"] as const;
+	const transitions = ["enable", "disable", "rotate"] as const;
+	const cases = selections.flatMap((selection) =>
+		transitions.map((kind) => ({ selection, kind })),
+	);
+	for (const { selection, kind } of cases) {
 		const disk = new MemoryDisk();
 		const a = device(disk, "transition-probe", null);
+		a.settings.syncHiddenFiles = selection !== "default";
+		if (selection === "all") {
+			a.settings.excludePatterns = [];
+		}
 		const flow = encryptionFlow(a);
 		const expected = Object.fromEntries(
 			Array.from({ length: 50 }, (_, index) => [
@@ -152,13 +161,13 @@ export async function runEncryptionTransitions(): Promise<void> {
 			disk.beforeRequest = undefined;
 			disk.afterRequest = undefined;
 			for (const [metric, limit] of Object.entries({
-				requests: 120,
+				requests: selection === "default" ? 220 : 120,
 				canonicalDownloads: 4,
 				peakRequests: 4,
 			})) {
 				assert.ok(
 					phases.cleanup![metric]! <= limit,
-					`cleanup ${metric} budget`,
+					`${selection} ${kind} cleanup ${metric} budget: ${phases.cleanup![metric]} > ${limit}`,
 				);
 			}
 			assert.equal(
@@ -178,8 +187,8 @@ export async function runEncryptionTransitions(): Promise<void> {
 			);
 			assert.equal(
 				phases.cleanup!.userDeletes,
-				5,
-				"one recursive DELETE per old root",
+				selection === "default" ? 50 : 5,
+				"only collapse roots covered by the entire selection",
 			);
 			assert.equal(
 				derivations.count,
@@ -195,6 +204,7 @@ export async function runEncryptionTransitions(): Promise<void> {
 			a.vault.put(oraclePath, bytes(expected[oraclePath]!));
 			await a.assertSettled(expected);
 			const row = {
+				selection,
 				kind,
 				files: 50,
 				maxConcurrency: 20,

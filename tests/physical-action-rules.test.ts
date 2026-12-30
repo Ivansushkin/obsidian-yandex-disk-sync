@@ -9,7 +9,7 @@ import {
 } from "../src/types";
 import {
 	classifyPhysicalDeleteResource,
-	isPhysicalDeleteAuthorized,
+	classifyPhysicalDelete,
 } from "../src/sync/files/action-rules";
 
 function action(
@@ -46,31 +46,46 @@ test("physical cleanup requires current epoch and canonical deletion or accepted
 		targetPath: "renamed.md",
 		baselineSha256: "target",
 	};
-	const cases: [string, PendingPhysicalAction, FileMetadata[], boolean][] = [
-		["newer live source", action("epoch"), [restored], false],
-		["exact tombstone", action("epoch"), [tombstone], true],
+	const cases: [
+		string,
+		PendingPhysicalAction,
+		FileMetadata[],
+		ReturnType<typeof classifyPhysicalDelete>,
+	][] = [
+		["newer live source", action("epoch"), [restored], "cancelled"],
+		["exact tombstone", action("epoch"), [tombstone], "authorized"],
 		[
 			"folder tombstone",
 			action("epoch", "folder-delete"),
 			[tombstone],
-			true,
+			"authorized",
 		],
-		["Force without initiator", action("epoch", "force-reset"), [], true],
+		[
+			"Force without initiator",
+			action("epoch", "force-reset"),
+			[],
+			"authorized",
+		],
 		[
 			"Force with tombstone",
 			action("epoch", "force-reset"),
 			[tombstone],
-			true,
+			"authorized",
 		],
 		[
 			"old Force epoch",
 			action("old-epoch", "force-reset"),
 			[tombstone],
-			false,
+			"cancelled",
 		],
-		["unaccepted retarget", retarget, [], false],
-		["accepted retarget", retarget, [target], true],
-		["restored source after retarget", retarget, [target, restored], false],
+		["unaccepted retarget", retarget, [], "deferred"],
+		["accepted retarget", retarget, [target], "authorized"],
+		[
+			"restored source after retarget",
+			retarget,
+			[target, restored],
+			"cancelled",
+		],
 	];
 	for (const [label, cleanup, files, expected] of cases) {
 		const canonical = createEmptyIndex("device", "epoch");
@@ -78,7 +93,7 @@ test("physical cleanup requires current epoch and canonical deletion or accepted
 			files.map((file) => [file.path, file]),
 		);
 		assert.equal(
-			isPhysicalDeleteAuthorized(cleanup, canonical),
+			classifyPhysicalDelete(cleanup, canonical),
 			expected,
 			label,
 		);

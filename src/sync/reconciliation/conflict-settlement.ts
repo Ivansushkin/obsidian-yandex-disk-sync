@@ -1,3 +1,5 @@
+import { isUploadPending } from "../../errors";
+import { t } from "../../i18n";
 import { LocalFileChangedError } from "../../api/vault-adapter";
 import { type StableLogicalFileSnapshot } from "../../api/yandex-client";
 import type {
@@ -8,7 +10,8 @@ import type {
 } from "../../types";
 import { computeSha256 } from "../../utils/hash-utils";
 import { logger } from "../../utils/logger";
-import { getExtension, joinPath } from "../../utils/path-utils";
+import { conflictCandidates } from "./conflicts";
+import { joinPath } from "../../utils/path-utils";
 import {
 	getPhysicalResourceFingerprint,
 	matchesListedFile,
@@ -64,7 +67,7 @@ export async function readVerifiedRemoteVersion(
 	) {
 		throw new Error("Canonical changed during content verification");
 	}
-	const sha256 = await computeSha256(snapshot.content);
+	const sha256 = snapshot.sha256;
 	if (
 		selection &&
 		(!selection.remoteMeta ||
@@ -128,6 +131,27 @@ export async function assertRetainedConflictCopy(
 	}
 }
 
+/** Publish the displaced contents once, regardless of which side supplied them. */
+export async function retainConflictVersion(
+	deps: Dependencies,
+	path: string,
+	content: ArrayBuffer,
+	sha256: string,
+	epoch: string,
+): Promise<string> {
+	const snapshot = { content, sha256 };
+	const copy = await preserveLocalConflictCopy(deps, path, snapshot);
+	const mutation = await uploadCausalConflictCopy(deps, copy, snapshot);
+	if (mutation) {
+		if (!(await saveRemoteIndexBestEffort(deps))) {
+			throw new Error("Conflict copy could not be committed");
+		}
+		deps.indexManager.confirmMutation(mutation.id);
+	}
+	await assertRetainedConflictCopy(deps, copy, sha256, epoch);
+	return copy;
+}
+
 /** Handle conflict */
 export async function handleConflict(
 	deps: Dependencies,
@@ -159,36 +183,17 @@ export async function handleConflict(
 		await fileOperations.applyDownloadedContent(
 			deps.fileOperations,
 			op.path,
-			remote.snapshot.content,
-			{
-				remoteFingerprint:
-					getPhysicalResourceFingerprint(remote.snapshot.resource) ??
-					undefined,
-				serverMtime: new Date(
-					remote.snapshot.resource.modified,
-				).getTime(),
-			},
+			remote.snapshot,
+			{ expectedSha256: localSha256 },
 			localSha256,
 			checkFolder,
 		);
 		return;
 	}
-	logger.debug("Conflict stage", { stage: "preserve-local-copy" });
-	const conflictPath = await preserveLocalConflictCopy(
+	const conflictPath = await retainConflictVersion(
 		deps,
 		op.path,
 		localContent,
-	);
-	logger.debug("Conflict stage", { stage: "upload-copy" });
-	await uploadCausalConflictCopy(deps, conflictPath, localContent);
-	logger.debug("Conflict stage", { stage: "commit-copy" });
-	if (!(await saveRemoteIndexBestEffort(deps))) {
-		throw new Error("Conflict copy could not be committed");
-	}
-	logger.debug("Conflict stage", { stage: "verify-copy" });
-	await assertRetainedConflictCopy(
-		deps,
-		conflictPath,
 		localSha256,
 		remote.canonical.epoch,
 	);
@@ -206,13 +211,8 @@ export async function handleConflict(
 	await fileOperations.applyDownloadedContent(
 		deps.fileOperations,
 		op.path,
-		winner.snapshot.content,
-		{
-			remoteFingerprint:
-				getPhysicalResourceFingerprint(winner.snapshot.resource) ??
-				undefined,
-			serverMtime: new Date(winner.snapshot.resource.modified).getTime(),
-		},
+		winner.snapshot,
+		{ expectedSha256: remote.sha256, retainedConflictPath: conflictPath },
 		localSha256,
 		checkFolder,
 	);
@@ -223,20 +223,20 @@ export async function handleConflict(
 export async function preserveLocalConflictCopy(
 	deps: Dependencies,
 	path: string,
-	content: ArrayBuffer,
+	{ content, sha256 }: { content: ArrayBuffer; sha256: string },
 ): Promise<string> {
-	const sha256 = await computeSha256(content);
 	const canonical = await deps.indexManager.readCanonicalIndex();
-	const key = await computeSha256(
-		new TextEncoder().encode(`${path}\0${sha256}`).buffer,
-	);
-	const base = deps.conflictResolver.generateConflictName(path, key);
-	const extension = getExtension(base);
-	const suffix = extension ? base.slice(-(extension.length + 1)) : "";
-	const stem = suffix ? base.slice(0, -suffix.length) : base;
-	for (let attempt = 0; attempt < 32; attempt++) {
-		const candidate = attempt === 0 ? base : `${stem}_${attempt}${suffix}`;
-		if (deps.vaultAdapter.folderExists(candidate)) {
+	let allowed = false;
+	for (const candidate of await conflictCandidates(path, sha256)) {
+		if (!deps.vaultAdapter.shouldSync(candidate)) {
+			continue;
+		}
+		allowed = true;
+		const existing = canonical.files[candidate];
+		if (
+			(existing && (existing.deleted || existing.sha256 !== sha256)) ||
+			(await deps.vaultAdapter.folderExists(candidate))
+		) {
 			continue;
 		}
 		const physical = await deps.yandexClient.getLogicalResource(
@@ -255,32 +255,23 @@ export async function preserveLocalConflictCopy(
 					"Conflict candidate changed while being reserved",
 				);
 			}
-			if ((await computeSha256(verified.content)) !== sha256) {
+			if (verified.sha256 !== sha256) {
 				continue;
 			}
 		}
-		if (deps.vaultAdapter.fileExists(candidate)) {
-			if (
-				(await computeSha256(
-					await deps.vaultAdapter.readFile(candidate),
-				)) === sha256 &&
-				(!canonical.files[candidate] ||
-					(!canonical.files[candidate]?.deleted &&
-						canonical.files[candidate]?.sha256 === sha256))
-			) {
+		const matchesLocal = async () =>
+			(await computeSha256(
+				await deps.vaultAdapter.readFile(candidate),
+			)) === sha256;
+		if (await deps.vaultAdapter.fileExists(candidate)) {
+			if (await matchesLocal()) {
 				return candidate;
 			}
 			continue;
 		}
-		if (
-			canonical.files[candidate] &&
-			(canonical.files[candidate]?.deleted ||
-				canonical.files[candidate]?.sha256 !== sha256)
-		) {
-			continue;
-		}
 		try {
 			await deps.vaultAdapter.writeFile(candidate, content, {
+				incomingSha256: sha256,
 				expectedSha256: null,
 				validateBeforeWrite: () =>
 					deps.indexManager.assertRemoteScope(),
@@ -292,14 +283,15 @@ export async function preserveLocalConflictCopy(
 				throw error;
 			}
 			if (
-				deps.vaultAdapter.fileExists(candidate) &&
-				(await computeSha256(
-					await deps.vaultAdapter.readFile(candidate),
-				)) === sha256
+				(await deps.vaultAdapter.fileExists(candidate)) &&
+				(await matchesLocal())
 			) {
 				return candidate;
 			}
 		}
+	}
+	if (!allowed) {
+		throw new Error(t("notice.conflict_filtered"));
 	}
 	throw new Error("Could not reserve a free conflict path");
 }
@@ -308,9 +300,8 @@ export async function preserveLocalConflictCopy(
 export async function uploadCausalConflictCopy(
 	deps: Dependencies,
 	path: string,
-	content: ArrayBuffer,
+	{ content, sha256 }: { content: ArrayBuffer; sha256: string },
 ): Promise<PendingMutation | null> {
-	const sha256 = await computeSha256(content);
 	const canonical = await deps.indexManager.readCanonicalIndex();
 	const retained = canonical.files[path];
 	if (retained?.deleted || (retained && retained.sha256 !== sha256)) {
@@ -325,6 +316,9 @@ export async function uploadCausalConflictCopy(
 		try {
 			await deps.yandexClient.uploadFileExclusive(remotePath, content);
 		} catch (error) {
+			if (isUploadPending(error)) {
+				throw error;
+			}
 			physical =
 				await deps.yandexClient.downloadStableLogicalFile(remotePath);
 			if (!physical) {
@@ -334,7 +328,7 @@ export async function uploadCausalConflictCopy(
 		physical ??=
 			await deps.yandexClient.downloadStableLogicalFile(remotePath);
 	}
-	if (!physical || (await computeSha256(physical.content)) !== sha256) {
+	if (!physical || physical.sha256 !== sha256) {
 		throw new Error("Conflict copy changed before confirmation");
 	}
 	const existing = deps.indexManager.findPendingMatchingPut(

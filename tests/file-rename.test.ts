@@ -94,7 +94,9 @@ class RenameYandexFake {
 			modified: "2026-07-30T00:00:00.000Z",
 		});
 		this.uploads.push(path);
+		const rawHash = this.resources.get(path)!.sha256;
 		this.afterUpload?.();
+		return rawHash;
 	}
 
 	async uploadFileExclusive(path: string, content: ArrayBuffer) {
@@ -122,6 +124,7 @@ class RenameYandexFake {
 			? {
 					resource,
 					content: await this.downloadFile(path),
+					sha256: resource.sha256,
 					fingerprint: `sha256:${resource.sha256}`,
 					verifiedRawSha256: resource.sha256,
 				}
@@ -188,6 +191,8 @@ class RenameIndexFake extends MemoryIndex {
 			return await this.readCanonicalIndex();
 		};
 		return Object.assign(read, {
+			assertUnchanged: async () =>
+				assert.fail("Unexpected initial receive during rename"),
 			close: () => {},
 			assertCurrent: assertActive,
 			load: read,
@@ -519,6 +524,22 @@ test("file rename preserves causal sources and materializes only an authorized t
 			scenario.name,
 		);
 	}
+});
+
+test("renaming a new file defers an occupied physical target before allocating a put", async () => {
+	const { yandex, vault, index, engine } = createHarness();
+	vault.files.set("target.md", content("local"));
+	await yandex.uploadFile("remote/target.md", content("external"));
+	const result = await engine.renameFile("new.md", "target.md", {
+		epoch: "epoch-a",
+		baseRevision: 7,
+	});
+	assert.deepEqual(
+		await yandex.downloadFile("remote/target.md"),
+		content("external"),
+	);
+	assert.equal(result.requiresFullSync, "reconcile-rename");
+	assert.deepEqual(index.getPendingMutations(), []);
 });
 
 test("durable create rename and deep move materializes only final path", async () => {

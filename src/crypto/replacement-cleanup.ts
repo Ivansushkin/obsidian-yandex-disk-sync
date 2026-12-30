@@ -1,9 +1,13 @@
 import type { EncryptionContext } from "./context";
+import { t } from "../i18n/index";
 import type { EncryptionCodec } from "./encryption";
 import {
 	EncryptionReplacementRevokedError,
+	isHiddenUserFile,
+	mayExcludeHiddenFiles,
 	isPreservedRawPath,
 	isReplacementPath,
+	canResumeSelection,
 	isReplacementSubtree,
 } from "./replacement";
 import { planRecursiveDeletes } from "../sync/files/deletion-cover";
@@ -173,6 +177,7 @@ export async function cleanupEncryptionReplacement(
 							replacement.scope.syncDotObsidian,
 							replacement.scope.configDir,
 							sourceCodec !== null,
+							replacement.scope.hiddenPatternMode === "explicit",
 						)
 					) {
 						if (resource.type === "file") {
@@ -264,6 +269,15 @@ export async function cleanupEncryptionReplacement(
 					} else if (isReplacementPath(logical, replacement.scope)) {
 						removable.add(raw);
 					} else {
+						if (
+							initial.source.enabled &&
+							isHiddenUserFile(logical, replacement.scope)
+						) {
+							// The committed target stays authoritative. Keep the local source key for recovery.
+							const reason = t("notice.hidden_encryption_late");
+							context.ui.setBlock(reason);
+							throw new Error(reason);
+						}
 						preserved.add(raw);
 					}
 				}
@@ -329,15 +343,40 @@ export async function cleanupEncryptionReplacement(
 					renewReader();
 				}
 				if (deletions.length === 0 && !repaired) {
+					// Verification itself can take long enough for an old upload to land.
+					if (
+						initial.source.enabled &&
+						mayExcludeHiddenFiles(replacement.scope)
+					) {
+						const verified = new Set(
+							entries
+								.filter((entry) => entry.kind === "file")
+								.map((entry) => entry.path),
+						);
+						const latest = await index.getRemoteRawFileSnapshots();
+						assertCurrent();
+						if (
+							latest.some(
+								({ path }) =>
+									!verified.has(path) &&
+									!isPreservedRawPath(
+										path,
+										replacement.preservedRawPaths,
+									),
+							)
+						) {
+							continue;
+						}
+					}
 					const transition = context.getTransition();
 					if (
 						transition?.id === initial.id &&
 						transition.referenceFiles
 					) {
 						if (
-							!sameIndexValue(
-								index.getEncryptionReplacementScope(),
+							!canResumeSelection(
 								replacement.scope,
+								index.getEncryptionReplacementScope(),
 							)
 						) {
 							throw new Error(
@@ -376,12 +415,26 @@ async function deleteReplacementGroup(
 		1,
 		Math.min(context.getSettings().maxConcurrency, 4, deletions.length),
 	);
+	// Only callers ready before the observation starts may share it. A retry or a
+	// post-DELETE check can never consume its own earlier admission proof.
+	let pending: Promise<SyncIndex> | undefined;
+	const readGroupAuthority = (): Promise<SyncIndex> => {
+		pending ??= Promise.resolve().then(() => {
+			pending = undefined;
+			assertCurrent();
+			if (failed) {
+				throw firstFailure;
+			}
+			return index.assertMaintenanceAuthority(
+				epoch,
+				index.getMaintenance()!,
+				reader,
+			);
+		});
+		return pending;
+	};
 	await runWithConcurrencySettled(
-		Array.from({ length: workers }, (_, worker) => async () => {
-			const session =
-				worker === 0
-					? reader
-					: index.createCanonicalReadSession(assertCurrent);
+		Array.from({ length: workers }, () => async () => {
 			try {
 				while (!failed && cursor < deletions.length) {
 					const action = deletions[cursor++]!;
@@ -390,11 +443,11 @@ async function deleteReplacementGroup(
 						if (failed) {
 							throw firstFailure;
 						}
-						const current = await index.assertMaintenanceAuthority(
-							epoch,
-							index.getMaintenance()!,
-							session,
-						);
+						const current = await readGroupAuthority();
+						assertCurrent();
+						if (failed) {
+							throw firstFailure;
+						}
 						if (
 							!current.maintenance?.replacement?.deletions.some(
 								(entry) => sameIndexValue(entry, action),
@@ -422,10 +475,6 @@ async function deleteReplacementGroup(
 					firstFailure = error;
 				}
 				throw error;
-			} finally {
-				if (worker !== 0) {
-					session.close();
-				}
 			}
 		}),
 		workers,

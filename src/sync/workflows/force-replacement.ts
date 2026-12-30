@@ -1,16 +1,23 @@
+import { sameIndexValue } from "../canonical/transaction-rules";
 import { planRecursiveDeletes } from "../files/deletion-cover";
+import { sameRemoteStorageScope } from "../local/storage-scope";
 import { isPathInsideFolder } from "../canonical/mutation-rules";
 import {
 	assertForceRecovery,
+	isForceIndexLock,
 	ForceRecoveryPendingError,
 	ForceSourceFormatError,
 	ForceScopeConflictError,
+	type DirectForceCheckpoint,
 	type ForceDirection,
 	type ForceRecovery,
 	type ForceSourceFile,
 } from "./force-state";
 import type { VaultAdapter } from "../../api/vault-adapter";
-import type { YandexDiskClient } from "../../api/yandex-client";
+import {
+	getVerifiedRawSha256,
+	type YandexDiskClient,
+} from "../../api/yandex-client";
 import {
 	EncryptionService,
 	type EncryptionCodec,
@@ -19,6 +26,7 @@ import { EncryptionManager } from "../../crypto/encryption-manager";
 import { getNewEncryptionPasswordError } from "../../crypto/password-policy";
 import { parseEncryptionManifest } from "../../crypto/manifest-schema";
 import {
+	freezeSelection,
 	isReplacementPath,
 	isReplacementSubtree,
 	isPreservedRawPath,
@@ -29,6 +37,7 @@ import {
 	type EncryptionManifest,
 	type EncryptionReplacementScope,
 	type FileMetadata,
+	type PendingUpload,
 	type RecursiveDeleteAction,
 	type SyncIndex,
 	type SyncPhase,
@@ -44,6 +53,7 @@ import {
 	getPortablePathKey,
 	hasPortablePathCollision,
 	isForceSourcePath,
+	isRootIndexLockPath,
 	isVaultTrashPath,
 	joinPath,
 	mayBeEncryptedPath,
@@ -57,19 +67,24 @@ import {
 } from "../../utils/path-utils";
 import {
 	createSafeRecord,
-	getRecordValue,
 	protectRecord,
 	setRecordValue,
 } from "../../utils/record-utils";
-import { getPhysicalResourceFingerprint } from "../../utils/resource-fingerprint";
+import {
+	getPhysicalResourceFingerprint,
+	getStableContentFingerprint,
+	isHashStableContentFingerprint,
+} from "../../utils/resource-fingerprint";
 import {
 	ConcurrentSyncChangeError,
 	isConcurrentSyncChange,
+	isUploadPending,
 	RemoteHttpError,
 } from "../../errors";
 import { findErrorCause } from "../../utils/error-utils";
 import type { IndexManager } from "../canonical/manager";
 import {
+	ForceSourceChangedError,
 	LegacyIndexFormatError,
 	UnreadableRemoteIndexError,
 } from "../canonical/errors";
@@ -114,6 +129,8 @@ export type ForceReplacementPorts = Pick<
 >;
 export interface PreparedForceReplacement {
 	recovery: ForceRecovery;
+	initialRootResourceId?: string | null;
+	archiveHashes?: ReadonlyMap<string, string>;
 	codec: EncryptionCodec | null;
 	password: string | null;
 	/** Ephemeral selection; persisted pending actions already freeze the admitted remainder. */
@@ -153,6 +170,7 @@ function traverse(path: string, scope: EncryptionReplacementScope): boolean {
 		scope.excludePatterns,
 		scope.syncDotObsidian,
 		scope.configDir,
+		scope.hiddenPatternMode === "explicit",
 	);
 }
 
@@ -172,6 +190,7 @@ function inspectRaw(
 		scope.syncDotObsidian,
 		scope.configDir,
 		encrypted,
+		scope.hiddenPatternMode === "explicit",
 	);
 }
 
@@ -300,7 +319,9 @@ async function readRemoteForceSource(
 		plan.codec,
 		position,
 	);
-	const sha256 = await computeSha256(content);
+	const sha256 = plan.codec
+		? await computeSha256(content)
+		: await getVerifiedRawSha256(snapshot);
 	assertActive();
 	return {
 		content,
@@ -412,6 +433,18 @@ async function* readRemoteForceWindows(
 	}
 }
 
+/** Reject an obsolete selection even when the ordinary watcher queues are empty. */
+export function forceSelectionChanged(
+	state: ForceRecovery,
+	settings: YandexDiskSyncSettings,
+	configDir: string,
+): boolean {
+	return !sameIndexValue(
+		state.direct?.safety?.selection,
+		freezeSelection(settings, configDir),
+	);
+}
+
 /** Fence transfers against an intervening client connection or codec change. */
 function forceConnectionGuard(
 	deps: ForceReplacementDependencies,
@@ -420,7 +453,18 @@ function forceConnectionGuard(
 	const version = deps.client.getReadConfigurationVersion();
 	return () => {
 		plan.assertConfiguration();
-		if (deps.client.getReadConfigurationVersion() !== version) {
+		if (
+			deps.client.getReadConfigurationVersion() !== version ||
+			(plan.recovery.direct?.safety &&
+				(!plan.scope ||
+					plan.recovery.direct.safety.selection !== plan.scope) &&
+				plan.recovery.direct.stage !== "publishing" &&
+				forceSelectionChanged(
+					plan.recovery,
+					deps.settings,
+					deps.adapter.vault.configDir,
+				))
+		) {
 			throw new ForceConfigurationChangedError();
 		}
 	};
@@ -512,7 +556,8 @@ async function assertNoRetiredTrash(
 async function assertForceCanReplaceReceipt(
 	deps: ForceReplacementDependencies,
 	plan: PreparedForceReplacement,
-): Promise<void> {
+	captureUploads = false,
+): Promise<Pick<SyncIndex, "epoch" | "uploadIntents"> | null> {
 	const root = plan.recovery.remotePath;
 	const destinationCodec = plan.destinationCodec ?? null;
 	const children = await deps.client.getRawChildren(root);
@@ -541,21 +586,35 @@ async function assertForceCanReplaceReceipt(
 			opaqueRoots.add(path);
 		}
 	}
-	if (!opaqueRoots.size) {
-		return;
+	const carry =
+		captureUploads &&
+		plan.codec === destinationCodec &&
+		plan.recovery.source.length > 0;
+	let canonical: SyncIndex | null = null;
+	if (opaqueRoots.size) {
+		canonical = await deps.index
+			.readCanonicalIndexWithCodecIfPresent(destinationCodec)
+			.catch((error: unknown) => {
+				if (
+					error instanceof LegacyIndexFormatError ||
+					(!destinationCodec &&
+						error instanceof UnreadableRemoteIndexError)
+				) {
+					return null;
+				}
+				throw error;
+			});
+	} else if (carry && children.some((entry) => entry.name === indexName)) {
+		// Old metadata is optional. Do not repair locks or require a readable
+		// destination index to perform an explicitly confirmed replacement.
+		const read = deps.index.createCanonicalReadSession(
+			plan.assertConfiguration,
+			true,
+		);
+		canonical = await read()
+			.catch(() => null)
+			.finally(() => read.close());
 	}
-	const canonical = await deps.index
-		.readCanonicalIndexWithCodecIfPresent(destinationCodec)
-		.catch((error: unknown) => {
-			if (
-				error instanceof LegacyIndexFormatError ||
-				(!destinationCodec &&
-					error instanceof UnreadableRemoteIndexError)
-			) {
-				return null;
-			}
-			throw error;
-		});
 	for (const path of canonical?.epochAdoption?.preservedRawPaths ?? []) {
 		if (
 			!opaqueRoots.has(path.split("/", 1)[0]!) ||
@@ -586,6 +645,9 @@ async function assertForceCanReplaceReceipt(
 		}
 	}
 	plan.assertConfiguration();
+	return carry && canonical?.uploadIntents?.length
+		? { epoch: canonical.epoch, uploadIntents: canonical.uploadIntents }
+		: null;
 }
 
 /** Prove every selected source is readable before any destination deletion. */
@@ -825,6 +887,33 @@ async function scanSource(
 			}
 		}
 	}
+	// A later scan can refresh bytes, but cannot silently shrink a confirmed replacement.
+	const files = new Set(source.map(({ path }) => path));
+	const folders = new Set(directories.map(({ path }) => path));
+	if (
+		state.phase === "prepared" &&
+		(state.source.some(({ path }) => !files.has(path)) ||
+			direct.directories.some(({ path }) => !folders.has(path)))
+	) {
+		throw new ForceSourceChangedError();
+	}
+	if (state.direction === "from_local") {
+		const loaded = deps.adapter.getLocalPathEntries();
+		const selected = (path: string) =>
+			isForceSourcePath(path, direct.configDir) &&
+			(!plan.scope || isReplacementPath(path, plan.scope));
+		if (
+			loaded.files.some((path) => !files.has(path) && selected(path)) ||
+			loaded.folders.some(
+				(path) =>
+					!folders.has(path) &&
+					selected(path) &&
+					(!plan.scope || traverse(path, plan.scope)),
+			)
+		) {
+			throw new ForceSourceChangedError();
+		}
+	}
 	source.sort((a, b) => a.path.localeCompare(b.path));
 	const sourceDigest = await digestSource(source);
 	assertActive();
@@ -874,12 +963,7 @@ export async function prepareForceReplacement(
 	if (root && root.type !== "dir") {
 		throw new Error("Force storage root is not a folder");
 	}
-	const scope: EncryptionReplacementScope = {
-		syncPatterns: [...deps.settings.syncPatterns],
-		excludePatterns: [...deps.settings.excludePatterns],
-		syncDotObsidian: deps.settings.syncDotObsidian,
-		configDir: deps.adapter.vault.configDir,
-	};
+	const scope = freezeSelection(deps.settings, deps.adapter.vault.configDir);
 	const destinationManifest = await deps.index.downloadEncryptionManifest();
 	let destinationCodec: EncryptionCodec | null = null;
 	let password = deps.settings.encryptionPassword;
@@ -1007,6 +1091,7 @@ export async function prepareForceReplacement(
 	};
 	const plan: PreparedForceReplacement = {
 		recovery,
+		initialRootResourceId: recovery.rootResourceId,
 		codec,
 		password: codec ? password : null,
 		scope,
@@ -1018,11 +1103,13 @@ export async function prepareForceReplacement(
 				deps.settings.remotePath !== remotePath ||
 				deps.settings.yandexTokenSecret !== token ||
 				deps.adapter.vault.configDir !== recovery.direct!.configDir ||
-				JSON.stringify(deps.settings.syncPatterns) !==
-					JSON.stringify(scope.syncPatterns) ||
-				JSON.stringify(deps.settings.excludePatterns) !==
-					JSON.stringify(scope.excludePatterns) ||
-				deps.settings.syncDotObsidian !== scope.syncDotObsidian
+				!sameIndexValue(
+					freezeSelection(
+						deps.settings,
+						deps.adapter.vault.configDir,
+					),
+					scope,
+				)
 			) {
 				throw new ForceConfigurationChangedError();
 			}
@@ -1217,6 +1304,12 @@ function forceIndex(
 	const index = createEmptyIndex(deps.settings.deviceId, state.epoch);
 	index.revision = final ? (state.completion?.revision ?? 3) : 1;
 	index.files = structuredClone(state.files);
+	const intents = state.direct?.uploadIntents?.filter((item) =>
+		Object.prototype.hasOwnProperty.call(index.files, item.path),
+	);
+	if (intents?.length) {
+		index.uploadIntents = intents;
+	}
 	if (!final) {
 		index.maintenance = {
 			id: state.id,
@@ -1235,6 +1328,48 @@ function forceIndex(
 	return index;
 }
 
+function hasForceActions(direct: DirectForceCheckpoint): boolean {
+	return Boolean(
+		direct.pendingDeletes.length ||
+		direct.pendingFiles.length ||
+		direct.pendingDirectories.length,
+	);
+}
+
+/** Only a completed single-shot final publication lets ordinary writers advance this Force epoch. */
+export async function confirmForceSuccessor(
+	deps: ForceReplacementDependencies,
+	upload: PendingUpload,
+): Promise<boolean> {
+	const state = deps.getRecovery?.();
+	const direct = state?.direct;
+	if (
+		!state ||
+		direct?.format !== "direct-v1" ||
+		state.phase !== "cleanup" ||
+		direct.stage !== "publishing" ||
+		!direct.canonicalReset ||
+		hasForceActions(direct) ||
+		state.completion !== null ||
+		upload.operationId !== state.id ||
+		upload.epoch !== state.epoch ||
+		upload.deviceId !== deps.settings.deviceId ||
+		upload.remotePath !== state.remotePath ||
+		upload.rootResourceId !== state.rootResourceId
+	) {
+		return false;
+	}
+	const plan = await resumeForceReplacement(deps, state);
+	const expected = forceIndex(deps, state, true);
+	const observed = await deps.index.readDirectForcePublication(
+		state,
+		expected,
+		plan.codec,
+		plan.assertConfiguration,
+	);
+	return !observed.maintenance && observed.revision > expected.revision;
+}
+
 /** A raw-only file can be acknowledged only when no write is needed. */
 async function assertRetainedForceFileMatches(
 	adapter: VaultAdapter,
@@ -1246,18 +1381,107 @@ async function assertRetainedForceFileMatches(
 	}
 }
 
+/** Weak provider metadata is insufficient to identify a deletion target. */
+async function remoteTargetHash(
+	deps: ForceReplacementDependencies,
+	path: string,
+	resource?: YandexResource,
+): Promise<string> {
+	if (resource) {
+		assertForceResourceIdentity(resource, path);
+	}
+	if (resource?.sha256) {
+		return resource.sha256;
+	}
+	const snap = await deps.client.downloadStableRawFile(path, resource);
+	if (!snap) {
+		throw new ForceScopeConflictError();
+	}
+	return getVerifiedRawSha256(snap);
+}
+
+/** Expand a confirmed cover once. New children never become deletion targets. */
+function expandForceDeletes(
+	direct: DirectForceCheckpoint,
+): DirectForceCheckpoint["pendingDeletes"] {
+	const safety = direct.safety!;
+	const pending = new Map(
+		direct.pendingDeletes.map((action) => [action.path, action]),
+	);
+	for (const target of safety.targets) {
+		if (target.kind === "absent" || pending.has(target.rawPath)) {
+			continue;
+		}
+		for (
+			let parent = getDirectory(target.rawPath);
+			parent;
+			parent = getDirectory(parent)
+		) {
+			const ancestor = pending.get(parent);
+			if (
+				ancestor?.kind === "dir" &&
+				ancestor.location === target.location
+			) {
+				pending.set(target.rawPath, {
+					path: target.rawPath,
+					kind: target.kind,
+					location: target.location,
+				});
+				break;
+			}
+		}
+	}
+	return [...pending.values()].sort(
+		(a, b) => b.path.split("/").length - a.path.split("/").length,
+	);
+}
+
+/** Bind one unstarted reset to this device and a strong identity or an empty slot. */
+async function initialResetProof(
+	state: ForceRecovery,
+	deviceId: string,
+	children: YandexResource[],
+): Promise<string | null> {
+	if (children.some((item) => isRootIndexLockPath(item.name))) {
+		return null;
+	}
+	const index = children.find((item) => item.name === indexName);
+	const fingerprint = getStableContentFingerprint(index ?? null);
+	if (
+		index &&
+		(index.type !== "file" || !isHashStableContentFingerprint(fingerprint))
+	) {
+		return null;
+	}
+	const identity = await computeSha256FromString(
+		JSON.stringify([
+			deviceId,
+			state.id,
+			state.epoch,
+			state.rootResourceId,
+			state.sourceDigest,
+			fingerprint,
+		]),
+	);
+	return (index ? "replace:" : "create:") + identity;
+}
+
 /** Freeze selected deletes while retaining every excluded or protected descendant. */
-async function prepareScopedDeletion(
+async function prepareDeletion(
 	deps: ForceReplacementDependencies,
 	plan: PreparedForceReplacement,
 ): Promise<void> {
 	const state = plan.recovery;
-	const scope = plan.scope!;
+	const scope = plan.scope;
+	if (!scope) {
+		throw new ForceRecoveryPendingError();
+	}
 	const local = state.direction === "from_remote";
 	const codec = local ? null : (plan.destinationCodec ?? null);
 	const preserved = new Set<string>();
 	let preservedEncrypted = false;
-	let entries: RecursiveDeleteAction[];
+	let entries: (RecursiveDeleteAction & { resource?: YandexResource })[];
+	const safety = state.direct?.safety;
 	if (local) {
 		const tree = await deps.adapter.getForceTree(false);
 		entries = [
@@ -1282,9 +1506,10 @@ async function prepareScopedDeletion(
 				return inspect;
 			},
 		);
-		entries = resources.map((entry) => ({
-			path: toLocalPath(entry.path, state.remotePath),
-			kind: entry.type,
+		entries = resources.map((resource) => ({
+			path: toLocalPath(resource.path, state.remotePath),
+			kind: resource.type,
+			resource,
 		}));
 		if (!codec) {
 			await assertNoRetiredTrash(
@@ -1326,6 +1551,26 @@ async function prepareScopedDeletion(
 		}
 		if (selected) {
 			removable.add(entry.path);
+		}
+		if (safety && (selected || entry.kind === "dir")) {
+			safety.targets.push({
+				path,
+				rawPath: entry.path,
+				location: local ? "local" : "remote",
+				kind: entry.kind,
+				sha256:
+					entry.kind === "dir"
+						? null
+						: local
+							? await computeSha256(
+									await deps.adapter.readForceFile(path),
+								)
+							: await remoteTargetHash(
+									deps,
+									joinPath(state.remotePath, entry.path),
+									entry.resource,
+								),
+			});
 		}
 		if (
 			entry.kind === "dir" &&
@@ -1415,90 +1660,27 @@ async function prepareScopedDeletion(
 		removable,
 		preserved,
 		(path) => collapsible.has(path),
-	).map((entry) => ({ ...entry, location: local ? "local" : "remote" }));
-	{
-		state.direct!.pendingDeletes.push(
-			...(await deps.client.getRawChildren(state.remotePath))
-				.filter((entry) =>
-					toLocalPath(entry.path, state.remotePath).startsWith(
-						".obsidian-sync-index.lock.",
-					),
-				)
-				.map((entry) => ({
-					path: toLocalPath(entry.path, state.remotePath),
-					location: "remote" as const,
-					kind: entry.type,
-				})),
+	).map(({ path, kind }) => ({
+		path,
+		kind,
+		location: local ? "local" : "remote",
+	}));
+	const children = await deps.client.getRawChildren(state.remotePath);
+	if (safety) {
+		state.originalCanonicalFingerprint = await initialResetProof(
+			state,
+			deps.settings.deviceId,
+			children,
 		);
 	}
-}
-
-/** Inventory deletion targets once; subsequent sync retries never restart the broad purge. */
-async function prepareDeletion(
-	deps: ForceReplacementDependencies,
-	plan: PreparedForceReplacement,
-): Promise<void> {
-	const state = plan.recovery;
-	const direct = state.direct!;
-	if (plan.scope) {
-		await prepareScopedDeletion(deps, plan);
-		return;
-	}
-	if (state.direction === "from_local") {
-		const entries = (
-			await deps.client.getRawChildren(state.remotePath)
-		).map((entry) => ({
+	const locks = children
+		.map((entry) => ({
 			path: toLocalPath(entry.path, state.remotePath),
+			location: "remote" as const,
 			kind: entry.type,
-		}));
-		direct.pendingDeletes = planRecursiveDeletes(
-			entries,
-			new Set(entries.map((entry) => entry.path)),
-			new Set([
-				".backup",
-				indexName,
-				manifestName,
-				...entries
-					.filter(({ path }) => isVaultTrashPath(path))
-					.map(({ path }) => path),
-			]),
-		).map((entry) => ({ ...entry, location: "remote" }));
-	} else {
-		const tree = await deps.adapter.getForceTree(false);
-		const entries = [
-			...tree.directories.map((path) => ({ path, kind: "dir" as const })),
-			...tree.files.map((path) => ({ path, kind: "file" as const })),
-		];
-		const preserved = new Set(
-			entries
-				.filter(
-					({ path }) =>
-						!deps.adapter.vault.getAbstractFileByPath(path),
-				)
-				.map(({ path }) => path),
-		);
-		const removable = new Set(entries.map(({ path }) => path));
-		direct.pendingDeletes = [
-			...planRecursiveDeletes(
-				entries,
-				removable,
-				preserved,
-				(path) =>
-					!containsForceLocalPreservedPath(path, direct.configDir),
-			).map((entry) => ({ ...entry, location: "local" as const })),
-			...(await deps.client.getRawChildren(state.remotePath))
-				.filter((entry) =>
-					toLocalPath(entry.path, state.remotePath).startsWith(
-						".obsidian-sync-index.lock.",
-					),
-				)
-				.map((entry) => ({
-					path: toLocalPath(entry.path, state.remotePath),
-					location: "remote" as const,
-					kind: entry.type,
-				})),
-		];
-	}
+		}))
+		.filter(isForceIndexLock);
+	state.direct!.pendingDeletes.push(...locks);
 }
 
 /** Publish compatible encryption parameters directly, never temporary source/target manifests. */
@@ -1539,12 +1721,15 @@ async function publishManifest(
 		try {
 			await deps.client.uploadFile(path, content, false, true, true);
 		} catch (error) {
+			if (isUploadPending(error)) {
+				throw error;
+			}
 			uploadError = error;
 		}
 		const actual = await deps.client.downloadStableRawFile(path);
 		if (
 			!actual ||
-			(await computeSha256(actual.raw)) !==
+			(await getVerifiedRawSha256(actual)) !==
 				(await computeSha256FromString(content))
 		) {
 			throw uploadError instanceof Error
@@ -1552,7 +1737,9 @@ async function publishManifest(
 				: new Error("Force encryption manifest was not confirmed");
 		}
 	} else {
-		await deps.client.deleteResource(path, true, true);
+		if (await deps.client.getResource(path, 1, 0, true)) {
+			await deps.client.deleteResource(path, true, true);
+		}
 		if (await deps.client.getResource(path, 1, 0, true)) {
 			throw new Error(
 				"Force plaintext manifest removal was not confirmed",
@@ -1565,7 +1752,7 @@ async function ensureRemoteDirectory(
 	deps: ForceReplacementDependencies,
 	root: string,
 	path: string,
-	beforeMutation: () => Promise<void>,
+	beforeMutation: () => void,
 ): Promise<void> {
 	let current = root;
 	for (const segment of path.split("/")) {
@@ -1574,7 +1761,7 @@ async function ensureRemoteDirectory(
 		if (resource?.type === "file") {
 			throw new ForceScopeConflictError();
 		}
-		await beforeMutation();
+		beforeMutation();
 		await deps.client.createFolder(current);
 	}
 }
@@ -1583,26 +1770,27 @@ async function ensureRemoteDirectory(
 async function verifyUpload(
 	deps: ForceReplacementDependencies,
 	path: string,
-	content: ArrayBuffer,
+	size: number,
+	hash: string,
 ): Promise<YandexResource> {
-	const hash = await computeSha256(content);
 	const resource = await deps.client.getResource(path, 1, 0, true);
+	assertForceResourceIdentity(resource, path);
 	if (resource?.type !== "file") {
 		throw new Error("Force upload was not confirmed");
 	}
 	if (resource.sha256) {
-		if (resource.sha256 !== hash || resource.size !== content.byteLength) {
+		if (resource.sha256 !== hash || resource.size !== size) {
 			throw new Error(
 				"Force uploaded bytes do not match the selected source",
 			);
 		}
-	} else {
-		const actual = await deps.client.downloadStableRawFile(path);
-		if (!actual || (await computeSha256(actual.raw)) !== hash) {
-			throw new Error("Force uploaded bytes were not verified");
-		}
+		return resource;
 	}
-	return resource;
+	const actual = await deps.client.downloadStableRawFile(path, resource);
+	if (!actual || (await getVerifiedRawSha256(actual)) !== hash) {
+		throw new Error("Force uploaded bytes were not verified");
+	}
+	return actual.resource;
 }
 
 interface VerifiedForceCopy {
@@ -1618,63 +1806,89 @@ async function uploadForceFile(
 	plan: PreparedForceReplacement,
 	file: ForceSourceFile,
 ): Promise<VerifiedForceCopy> {
-	const state = plan.recovery;
-	let content: ArrayBuffer;
-	let raw: ArrayBuffer;
-	let resource: YandexResource;
-	const path = joinPath(state.remotePath, file.rawPath);
-	if ((await deps.adapter.vault.adapter.stat(file.path))?.type !== "file") {
-		const recovered = await deps.client.downloadStableRawFile(path);
-		if (!recovered) {
-			throw new ForceSourceMissingError();
-		}
-		content = await decodeSourceContent(recovered.raw, plan.codec);
-		if ((await computeSha256(content)) !== file.sha256) {
-			throw new ConcurrentSyncChangeError(
-				"Force destination does not match the missing source",
-			);
-		}
-		resource = recovered.resource;
-		raw = recovered.raw;
-	} else {
-		content = await deps.adapter.readForceFile(file.path);
-		raw = plan.codec ? await plan.codec.encrypt(content) : content;
-		const parent = getDirectory(file.rawPath);
-		if (parent) {
-			await ensureRemoteDirectory(
-				deps,
-				state.remotePath,
-				parent,
-				async () => plan.assertConfiguration(),
-			);
-		}
-		if ((await deps.client.getResource(path, 1, 0, true))?.type === "dir") {
+	const root = plan.recovery.remotePath;
+	const path = joinPath(root, file.rawPath);
+	const stat = await deps.adapter.vault.adapter.stat(file.path);
+	const content =
+		stat?.type === "file"
+			? await deps.adapter.readForceFile(file.path)
+			: null;
+	const parent = getDirectory(file.rawPath);
+	if (content && parent) {
+		await ensureRemoteDirectory(
+			deps,
+			root,
+			parent,
+			plan.assertConfiguration,
+		);
+	}
+	const existing = await deps.client.getResource(path, 1, 0, true);
+	assertForceResourceIdentity(existing, path);
+	if (existing) {
+		if (existing.type !== "file") {
 			throw new ForceScopeConflictError();
 		}
-		let uploadError: unknown;
-		try {
-			await deps.client.uploadFile(
-				path,
-				raw,
-				true,
-				true,
-				true,
-				async () => plan.assertConfiguration(),
-			);
-		} catch (error) {
-			uploadError = error;
+		const recovered = await deps.client.downloadStableRawFile(
+			path,
+			existing,
+		);
+		if (!recovered) {
+			throw new ForceScopeConflictError();
 		}
-		try {
-			resource = await verifyUpload(deps, path, raw);
-		} catch (error) {
-			throw uploadError instanceof Error ? uploadError : error;
+		const rawSha256 = await getVerifiedRawSha256(recovered);
+		const decoded = await decodeSourceContent(recovered.raw, plan.codec);
+		const sha256 = plan.codec ? await computeSha256(decoded) : rawSha256;
+		// If the original upload is visible, leave any subsequent local edit for ordinary sync.
+		if (sha256 !== file.sha256) {
+			if (!content) {
+				throw new ConcurrentSyncChangeError(
+					"Force destination does not match the missing source",
+				);
+			}
+			if (sha256 !== (await computeSha256(content))) {
+				throw new ForceScopeConflictError();
+			}
 		}
+		return {
+			sha256,
+			size: decoded.byteLength,
+			resource: recovered.resource,
+			rawSha256,
+		};
+	}
+	if (!content) {
+		throw new ForceSourceMissingError();
+	}
+	const raw = plan.codec ? await plan.codec.encrypt(content) : content;
+	let uploadError: unknown;
+	let dispatchedHash: string | void = undefined;
+	try {
+		dispatchedHash = await deps.client.uploadFile(
+			path,
+			raw,
+			true,
+			true,
+			false,
+			async () => plan.assertConfiguration(),
+		);
+	} catch (error) {
+		if (isUploadPending(error)) {
+			throw error;
+		}
+		uploadError = error;
+	}
+	const rawSha256 = dispatchedHash ?? (await computeSha256(raw));
+	let resource: YandexResource;
+	try {
+		resource = await verifyUpload(deps, path, raw.byteLength, rawSha256);
+	} catch (error) {
+		throw uploadError instanceof Error ? uploadError : error;
 	}
 	return {
-		sha256: await computeSha256(content),
+		sha256: plan.codec ? await computeSha256(content) : rawSha256,
 		size: content.byteLength,
 		resource,
-		rawSha256: await computeSha256(raw),
+		rawSha256,
 	};
 }
 
@@ -1731,10 +1945,7 @@ async function writeRemoteForceFile(
 	if (hasLocalChanges()) {
 		return "preserved";
 	}
-	if (
-		!getRecordValue(state.files, file.path) &&
-		(await deps.adapter.vault.adapter.exists(file.path))
-	) {
+	if (await deps.adapter.vault.adapter.exists(file.path)) {
 		if (stat?.type === "file") {
 			const local = await deps.adapter.readForceFile(file.path);
 			if ((await computeSha256(local)) === source.sha256) {
@@ -1951,6 +2162,15 @@ export async function applyForceReplacement(
 		);
 	}
 	const direct = state.direct;
+	const fresh = state.phase === "prepared";
+	const pendingReset =
+		state.phase === "applying" &&
+		direct.stage === "purging" &&
+		!direct.canonicalReset &&
+		direct.safety &&
+		!direct.safety.manifestInstalled &&
+		!direct.safety.narrowed &&
+		state.originalCanonicalFingerprint;
 	const result: ForceApplyResult = {
 		uploaded: 0,
 		downloaded: 0,
@@ -1975,6 +2195,81 @@ export async function applyForceReplacement(
 		deps.client.setEncryptionService(plan.codec);
 		// Installing the output codec starts this invocation's connection lifetime.
 		const assertActive = forceConnectionGuard(deps, plan);
+		let stopped = false;
+		const targetHash = state.manifest
+			? await computeSha256FromString(JSON.stringify(state.manifest))
+			: null;
+		const checkManifest = async (beforeReset = false) => {
+			const current = await deps.client.getResource(
+				joinPath(state.remotePath, manifestName),
+				1,
+				0,
+				true,
+			);
+			if (current && current.type !== "file") {
+				throw new ForceRecoveryPendingError();
+			}
+			const safety = direct.safety;
+			const allowed = (hash: string | null) =>
+				(!beforeReset && hash === targetHash) ||
+				Boolean(
+					safety &&
+					!safety.manifestInstalled &&
+					hash === safety.originalManifest,
+				);
+			if (!current) {
+				if (!allowed(null)) {
+					throw new ForceRecoveryPendingError();
+				}
+				return;
+			}
+			if (current.sha256 && allowed(current.sha256)) {
+				return;
+			}
+			const actual = await deps.index.downloadEncryptionManifest();
+			if (
+				!actual ||
+				!allowed(await computeSha256FromString(JSON.stringify(actual)))
+			) {
+				throw new ForceRecoveryPendingError();
+			}
+		};
+		const checkOwner = async () => {
+			if (stopped) {
+				throw new ForceRecoveryPendingError();
+			}
+			assertActive();
+			try {
+				if (
+					(!direct.safety || direct.stage === "publishing") &&
+					forceSelectionChanged(
+						state,
+						deps.settings,
+						deps.adapter.vault.configDir,
+					)
+				) {
+					throw new ForceRecoveryPendingError();
+				}
+				await checkManifest();
+				if (
+					(await deps.index.inspectDirectForceOwner(
+						state,
+						plan.codec,
+						assertActive,
+					)) !== "owned"
+				) {
+					throw new ForceRecoveryPendingError(
+						"Force superseded or unconfirmed",
+					);
+				}
+			} catch {
+				stopped = true;
+				throw new ForceRecoveryPendingError(
+					"Force superseded or unconfirmed",
+				);
+			}
+			assertActive();
+		};
 		const attempt = async (
 			path: string,
 			operation: () => Promise<void>,
@@ -1984,7 +2279,12 @@ export async function applyForceReplacement(
 				await operation();
 				return true;
 			} catch (error) {
-				if (error instanceof ForceConfigurationChangedError) {
+				if (
+					isUploadPending(error) ||
+					stopped ||
+					error instanceof ForceRecoveryPendingError ||
+					error instanceof ForceConfigurationChangedError
+				) {
 					throw error;
 				}
 				if (isConcurrentSyncChange(error)) {
@@ -1996,10 +2296,6 @@ export async function applyForceReplacement(
 				return false;
 			}
 		};
-		const pendingActions = () =>
-			direct.pendingDeletes.length +
-			direct.pendingFiles.length +
-			direct.pendingDirectories.length;
 		let observedFinal: SyncIndex | undefined;
 		const publishFinal = async () => {
 			const expected = forceIndex(deps, state, true);
@@ -2023,8 +2319,12 @@ export async function applyForceReplacement(
 							);
 						}
 					},
+					async () => !(await inspect()).maintenance,
 				);
 			} catch (error) {
+				if (isUploadPending(error)) {
+					throw error;
+				}
 				assertActive();
 				const current = await inspect();
 				if (current.maintenance) {
@@ -2039,7 +2339,7 @@ export async function applyForceReplacement(
 		};
 		if (
 			state.completion ||
-			(direct.stage === "publishing" && !pendingActions())
+			(direct.stage === "publishing" && !hasForceActions(direct))
 		) {
 			const baseline = forceIndex(deps, state, true);
 			result.completed = await attempt(indexName, async () => {
@@ -2051,8 +2351,23 @@ export async function applyForceReplacement(
 				);
 				assertActive();
 				if (observed.maintenance) {
-					await deps.index.withForceScope(state, () =>
-						deps.client.withWriteGuard(assertActive, publishFinal),
+					if (
+						forceSelectionChanged(
+							state,
+							deps.settings,
+							deps.adapter.vault.configDir,
+						)
+					) {
+						throw new ForceRecoveryPendingError();
+					}
+					await deps.index.withForceScope(
+						state,
+						() =>
+							deps.client.withWriteGuard(
+								assertActive,
+								publishFinal,
+							),
+						checkOwner,
 					);
 				} else {
 					observedFinal = observed;
@@ -2066,7 +2381,37 @@ export async function applyForceReplacement(
 			});
 			return result;
 		}
-		if (state.phase === "prepared") {
+		if (
+			!fresh &&
+			forceSelectionChanged(
+				state,
+				deps.settings,
+				deps.adapter.vault.configDir,
+			)
+		) {
+			throw new ForceRecoveryPendingError(
+				"Confirm the Force selection before resuming",
+			);
+		}
+		if (pendingReset) {
+			// A stopped confirmation must not reset a destination using a vanished source.
+			const checked = { ...state, direct: { ...direct } };
+			await scanSource(deps, {
+				...plan,
+				recovery: checked,
+				scope: direct.safety!.selection,
+			});
+			if (
+				checked.sourceDigest !== state.sourceDigest ||
+				JSON.stringify(checked.direct.directories) !==
+					JSON.stringify(direct.directories)
+			) {
+				throw new ForceRecoveryPendingError();
+			}
+		}
+		let previous: Pick<SyncIndex, "epoch" | "uploadIntents"> | null = null;
+		const priorRoot = state.rootResourceId;
+		if (fresh) {
 			await assertSourceEncryptionCurrent(deps, plan);
 			await scanSource(
 				deps,
@@ -2077,51 +2422,180 @@ export async function applyForceReplacement(
 					: deps.sourceProgress,
 			);
 			await assertSourceEncryptionCurrent(deps, plan);
-			await assertForceCanReplaceReceipt(deps, plan);
-			if (choice === "with-backup") {
-				const proof = state.backupProof;
-				if (!proof) {
-					throw new Error(
-						"The selected Force archive must be created before replacement",
-					);
-				}
-				const archive = await deps.client.downloadStableRawFile(
-					joinPath(state.remotePath, ".backup", proof.name),
+			previous = await assertForceCanReplaceReceipt(deps, plan, true);
+		}
+		if (
+			(fresh && choice === "with-backup") ||
+			(pendingReset && state.backupMode === "with-backup")
+		) {
+			const proof = state.backupProof;
+			if (!proof) {
+				throw new Error(
+					"The selected Force archive must be created before replacement",
 				);
-				if (
-					!archive ||
-					(await computeSha256(archive.raw)) !== proof.sha256
-				) {
-					throw new Error(
-						"The selected Force archive is missing or unreadable",
-					);
-				}
 			}
+			const archive = await deps.client.downloadStableRawFile(
+				joinPath(state.remotePath, ".backup", proof.name),
+			);
+			if (
+				!archive ||
+				(await getVerifiedRawSha256(archive)) !== proof.sha256
+			) {
+				throw new Error(
+					"The selected Force archive is missing or unreadable",
+				);
+			}
+		}
+		if (fresh) {
 			state.backupMode = choice;
 			await deps.client.withWriteGuard(assertActive, () =>
 				ensureForceRoot(deps, plan),
 			);
+			if (!plan.scope) {
+				throw new ForceRecoveryPendingError();
+			}
+			delete direct.uploadIntents;
+			if (previous?.uploadIntents) {
+				const selected = new Set(state.source.map((file) => file.path));
+				const sameRoot =
+					state.direction === "from_local" &&
+					priorRoot &&
+					priorRoot === plan.initialRootResourceId &&
+					state.rootResourceId === priorRoot &&
+					sameRemoteStorageScope(
+						{
+							remotePath: normalizePath(
+								state.remotePath.replace(/^disk:\//, ""),
+							),
+							rootResourceId: priorRoot,
+						},
+						deps.index.getLocalIndex().remoteScope,
+					);
+				// Match the exact prior revision before rebasing pending attempts on the new epoch.
+				const intents = previous.uploadIntents
+					.filter(
+						(item) =>
+							selected.has(item.path) &&
+							!(
+								sameRoot &&
+								deps.index.canRetireUpload(previous.epoch, item)
+							),
+					)
+					.map((item) => ({ ...item, revision: 0 }));
+				if (intents.length) {
+					direct.uploadIntents = intents;
+				}
+			}
+			direct.safety = {
+				format: "force-safety-v1",
+				selection: plan.scope,
+				originalManifest: plan.destinationManifest
+					? await computeSha256FromString(
+							JSON.stringify(plan.destinationManifest),
+						)
+					: null,
+				manifestInstalled: false,
+				narrowed: false,
+				targets: [],
+			};
 			await prepareDeletion(deps, plan);
 			assertActive();
+			if (
+				choice === "with-backup" &&
+				direct.safety.targets.some(
+					(target) =>
+						target.kind === "file" &&
+						plan.archiveHashes?.get(target.rawPath) !==
+							target.sha256,
+				)
+			) {
+				throw new ForceScopeConflictError(
+					"Force destination changed after archiving",
+				);
+			}
+			delete plan.archiveHashes;
 			state.phase = "applying";
 			await deps.persist(state);
 			logger.info("Direct Force phase saved", diagnostic());
 		}
 		assertForceRecovery(state);
 		deps.client.clearFolderCache();
+		const checkReset = async () => {
+			await checkManifest(true);
+			const proof = await initialResetProof(
+				state,
+				deps.settings.deviceId,
+				await deps.client.getRawChildren(state.remotePath),
+			);
+			if (!proof || proof !== pendingReset) {
+				throw new ForceRecoveryPendingError();
+			}
+			assertActive();
+		};
 		const apply = async (): Promise<boolean> => {
-			if (!direct.canonicalReset) {
-				await attempt(indexName, async () => {
-					await deps.index.publishDirectForceCanonical(
-						forceIndex(deps, state),
-						plan.codec,
-						true,
-					);
+			if (!fresh && !pendingReset) {
+				await checkOwner();
+				if (!direct.canonicalReset) {
 					direct.canonicalReset = true;
 					await deps.persist(state);
-				});
+				}
+			} else if (!direct.canonicalReset) {
+				if (
+					!(await attempt(indexName, async () => {
+						if (pendingReset) {
+							await checkReset();
+						}
+						// Clear the one-shot proof durably before any ambiguous DELETE or PUT.
+						if (state.originalCanonicalFingerprint) {
+							await deps.persist({
+								...state,
+								originalCanonicalFingerprint: null,
+							});
+							state.originalCanonicalFingerprint = null;
+						}
+						await deps.index.publishDirectForceCanonical(
+							forceIndex(deps, state),
+							plan.codec,
+							{
+								deleteExisting:
+									!pendingReset ||
+									pendingReset.startsWith("replace:"),
+								revalidate: pendingReset
+									? checkReset
+									: undefined,
+							},
+						);
+						direct.canonicalReset = true;
+						await deps.persist(state);
+					}))
+				) {
+					return false;
+				}
 			}
-			await attempt(manifestName, () => publishManifest(deps, plan));
+			if (
+				!(await attempt(manifestName, () =>
+					publishManifest(deps, plan),
+				))
+			) {
+				return false;
+			}
+			const safety = direct.safety!;
+			if (!safety.manifestInstalled || !safety.narrowed) {
+				const pendingDeletes = safety.narrowed
+					? direct.pendingDeletes
+					: expandForceDeletes(direct);
+				const confirmed = {
+					...safety,
+					manifestInstalled: true,
+					narrowed: true,
+				};
+				await deps.persist({
+					...state,
+					direct: { ...direct, safety: confirmed, pendingDeletes },
+				});
+				direct.safety = confirmed;
+				direct.pendingDeletes = pendingDeletes;
+			}
 			const destination =
 				state.direction === "from_local" ? "remote" : "local";
 			const destinationKey = (path: string) =>
@@ -2130,10 +2604,110 @@ export async function applyForceReplacement(
 				destinationKey(
 					destination === "remote" ? entry.rawPath : entry.path,
 				);
-			const deletions = [...direct.pendingDeletes];
+			const deletions = direct.pendingDeletes;
+			const evidence = new Map(
+				direct.safety!.targets.map((target) => [
+					target.rawPath,
+					target,
+				]),
+			);
+			const retireDelete = async (action: (typeof deletions)[number]) => {
+				const pendingDeletes = direct.pendingDeletes.filter(
+					(entry) => entry !== action,
+				);
+				await deps.persist({
+					...state,
+					direct: { ...direct, pendingDeletes },
+				});
+				direct.pendingDeletes = pendingDeletes;
+			};
 			for (const [position, action] of deletions.entries()) {
 				deps.progress?.("cleanup", position, deletions.length);
 				await attempt(action.path, async () => {
+					const service = isForceIndexLock(action);
+					const proof = evidence.get(action.path);
+					let expectedHash = proof?.sha256;
+					if (
+						!service &&
+						(!proof ||
+							proof.kind !== action.kind ||
+							proof.location !== action.location)
+					) {
+						throw new ForceScopeConflictError();
+					}
+					if (action.kind === "dir") {
+						// A failed child keeps all intersecting copies behind this parent.
+						if (
+							direct.pendingDeletes.some(
+								(other) =>
+									other.location === action.location &&
+									other.path.startsWith(action.path + "/"),
+							)
+						) {
+							return;
+						}
+						const local = action.location === "local";
+						const path = joinPath(state.remotePath, action.path);
+						const current = local
+							? await deps.adapter.vault.adapter.stat(action.path)
+							: await deps.client.getResource(path, 1, 0, true);
+						if (
+							current &&
+							current.type !== (local ? "folder" : "dir")
+						) {
+							throw new ForceScopeConflictError();
+						}
+						if (!current) {
+							await retireDelete(action);
+							return;
+						}
+						const hasContents = local
+							? await deps.adapter.vault.adapter
+									.list(action.path)
+									.then(
+										(list) =>
+											list.files.length +
+												list.folders.length >
+											0,
+									)
+							: (await deps.client.getRawChildren(path)).length >
+								0;
+						if (hasContents) {
+							await retireDelete(action);
+							return;
+						}
+					}
+					if (
+						action.location === "local" &&
+						action.kind === "file" &&
+						proof
+					) {
+						const stat = await deps.adapter.vault.adapter.stat(
+							action.path,
+						);
+						if (stat && stat.type !== "file") {
+							throw new ForceScopeConflictError();
+						}
+						const hash = stat
+							? await computeSha256(
+									await deps.adapter.readForceFile(
+										action.path,
+									),
+								)
+							: null;
+						if (hash && hash !== proof.sha256) {
+							const prior = Object.values(state.files).find(
+								(file) =>
+									getPortablePathKey(file.path) ===
+									getPortablePathKey(action.path),
+							);
+							if (prior?.sha256 !== hash) {
+								await retireDelete(action);
+								return;
+							}
+							expectedHash = prior.sha256;
+						}
+					}
 					if (
 						action.location === "local" &&
 						deps.hasLocalChanges?.(
@@ -2141,94 +2715,41 @@ export async function applyForceReplacement(
 							state.watcherBoundary ?? emptyWatcherBoundary,
 						)
 					) {
-						const tree = await deps.adapter.getForceTree(false);
-						const entries = [
-							...tree.files.map((path) => ({
-								path,
-								kind: "file" as const,
-							})),
-							...tree.directories.map((path) => ({
-								path,
-								kind: "dir" as const,
-							})),
-						].filter(
-							(entry) =>
-								entry.path === action.path ||
-								entry.path.startsWith(`${action.path}/`),
-						);
-						const retained = entries.filter(
-							(entry) =>
-								(entry.kind === "file" &&
-									deps.hasLocalChanges!(
-										entry.path,
-										state.watcherBoundary ??
-											emptyWatcherBoundary,
-									)) ||
-								(plan.scope &&
-									!isReplacementPath(entry.path, plan.scope)),
-						);
-						const narrowed = planRecursiveDeletes(
-							entries,
-							new Set(
-								entries
-									.filter(
-										(entry) => !retained.includes(entry),
-									)
-									.map((entry) => entry.path),
-							),
-							new Set(retained.map((entry) => entry.path)),
-							(path) =>
-								!deps.hasLocalChanges!(
-									path,
-									state.watcherBoundary ??
-										emptyWatcherBoundary,
-								),
-						)
-							.filter((entry) =>
-								entry.path.startsWith(`${action.path}/`),
-							)
-							.map((entry) => ({
-								...entry,
-								location: "local" as const,
-							}));
-						direct.pendingDeletes = [
-							...direct.pendingDeletes.filter(
-								(entry) => entry !== action,
-							),
-							...narrowed,
-						];
-						deletions.push(...narrowed);
-						await deps.persist(state);
+						await retireDelete(action);
 						return;
 					}
-					const deletion = destinationKey(action.path);
-					const affected = (entry: {
-						path: string;
-						rawPath: string;
-					}) =>
-						action.location === destination &&
-						isPathInsideFolder(copyKey(entry), deletion);
-					for (const file of state.source.filter(affected)) {
-						if (!direct.pendingFiles.includes(file.path)) {
-							direct.pendingFiles.push(file.path);
+					// Only older checkpoints can have acknowledged a copy under a pending deletion.
+					if (!fresh && action.location === destination) {
+						const deletion = destinationKey(action.path);
+						const affected = (entry: {
+							path: string;
+							rawPath: string;
+						}) => isPathInsideFolder(copyKey(entry), deletion);
+						for (const file of state.source.filter(affected)) {
+							if (!direct.pendingFiles.includes(file.path)) {
+								direct.pendingFiles.push(file.path);
+							}
+							delete state.files[file.path];
 						}
-						delete state.files[file.path];
-					}
-					for (const directory of direct.directories.filter(
-						affected,
-					)) {
-						if (
-							!direct.pendingDirectories.includes(directory.path)
-						) {
-							direct.pendingDirectories.push(directory.path);
+						for (const directory of direct.directories.filter(
+							affected,
+						)) {
+							if (
+								!direct.pendingDirectories.includes(
+									directory.path,
+								)
+							) {
+								direct.pendingDirectories.push(directory.path);
+							}
 						}
+						await deps.persist(state);
 					}
-					await deps.persist(state);
 					if (action.location === "remote") {
 						const path = joinPath(state.remotePath, action.path);
 						const absent = new Error(
 							"Force deletion target is already absent",
 						);
+						let attempted = false;
 						try {
 							await deps.client.deleteResource(
 								path,
@@ -2236,6 +2757,10 @@ export async function applyForceReplacement(
 								true,
 								async () => {
 									assertActive();
+									if (attempted && action.kind === "dir") {
+										throw new ForceScopeConflictError();
+									}
+									attempted = true;
 									const target =
 										await deps.client.getResource(
 											path,
@@ -2249,6 +2774,25 @@ export async function applyForceReplacement(
 									}
 									assertForceResourceIdentity(target, path);
 									if (target.type !== action.kind) {
+										throw new ForceScopeConflictError();
+									}
+									if (
+										!service &&
+										target.type === "file" &&
+										proof &&
+										(await remoteTargetHash(
+											deps,
+											path,
+											target,
+										)) !== proof.sha256
+									) {
+										throw new ForceScopeConflictError();
+									}
+									if (
+										target.type === "dir" &&
+										(await deps.client.getRawChildren(path))
+											.length
+									) {
 										throw new ForceScopeConflictError();
 									}
 								},
@@ -2274,32 +2818,34 @@ export async function applyForceReplacement(
 					} else {
 						await deps.adapter.deleteForcePath(
 							action.path,
-							async () => () => {
-								assertActive();
-								if (
-									deps.hasLocalChanges?.(
-										action.path,
-										state.watcherBoundary ??
-											emptyWatcherBoundary,
-									)
-								) {
-									throw new ConcurrentSyncChangeError(
-										"Force destination changed before deletion",
-									);
-								}
+							async () => {
+								await checkOwner();
+								return () => {
+									assertActive();
+									if (
+										deps.hasLocalChanges?.(
+											action.path,
+											state.watcherBoundary ??
+												emptyWatcherBoundary,
+										)
+									) {
+										throw new ConcurrentSyncChangeError(
+											"Force destination changed before deletion",
+										);
+									}
+								};
 							},
 							() =>
 								deps.expectWatcherEvent?.(
 									action.path,
 									"delete",
 								),
+							action.kind === "dir",
+							expectedHash,
 						);
 					}
-					direct.pendingDeletes = direct.pendingDeletes.filter(
-						(entry) => entry !== action,
-					);
+					await retireDelete(action);
 					result.deleted++;
-					await deps.persist(state);
 				});
 			}
 			direct.stage = "copying";
@@ -2317,10 +2863,11 @@ export async function applyForceReplacement(
 						isPathInsideFolder(deletion, path),
 				);
 			};
-			for (const path of [...direct.pendingDirectories]) {
-				const directory = direct.directories.find(
-					(entry) => entry.path === path,
-				)!;
+			const directories = new Map(
+				direct.directories.map((entry) => [entry.path, entry]),
+			);
+			for (const path of direct.pendingDirectories) {
+				const directory = directories.get(path)!;
 				if (!canCopy(directory)) {
 					continue;
 				}
@@ -2330,9 +2877,10 @@ export async function applyForceReplacement(
 							deps,
 							state.remotePath,
 							directory.rawPath,
-							async () => plan.assertConfiguration(),
+							plan.assertConfiguration,
 						);
 					} else {
+						await checkOwner();
 						await deps.adapter.createForceDirectory(
 							path,
 							assertActive,
@@ -2386,6 +2934,7 @@ export async function applyForceReplacement(
 								);
 								return;
 							}
+							await checkOwner();
 							const disposition = await writeRemoteForceFile(
 								deps,
 								plan,
@@ -2451,7 +3000,7 @@ export async function applyForceReplacement(
 			assertActive();
 			deps.progress?.("saving-index", 0, 1);
 			if (
-				pendingActions() ||
+				hasForceActions(direct) ||
 				result.errors.length ||
 				!direct.canonicalReset
 			) {
@@ -2484,28 +3033,56 @@ export async function applyForceReplacement(
 				await publishFinal();
 			});
 		};
-		await deps.index.withForceScope(state, async () => {
-			const committed = await deps.client.withWriteGuard(
-				assertActive,
-				apply,
-			);
-			if (committed) {
-				result.completed = await attempt("", () =>
-					finishForceReplacement(
-						deps,
-						plan,
-						assertActive,
-						observedFinal,
-					),
+		await deps.index.withForceScope(
+			state,
+			async () => {
+				const committed = await deps.client.withWriteGuard(
+					assertActive,
+					apply,
 				);
-			}
-		});
+				if (committed) {
+					result.completed = await attempt("", () =>
+						finishForceReplacement(
+							deps,
+							plan,
+							assertActive,
+							observedFinal,
+						),
+					);
+				}
+			},
+			async () => {
+				if (direct.canonicalReset) {
+					await checkOwner();
+					return;
+				}
+				// The first confirmed reset ignores previous history only inside
+				// the same physical root and configuration that the user chose.
+				const root = await deps.client.getResource(
+					state.remotePath,
+					1,
+					0,
+					true,
+				);
+				assertActive();
+				if (
+					(!fresh && !pendingReset) ||
+					!root?.resource_id ||
+					root.type !== "dir" ||
+					root.resource_id !== state.rootResourceId
+				) {
+					throw new ForceRecoveryPendingError();
+				}
+			},
+		);
 		return result;
 	} catch (error) {
 		failed = true;
 		if (
 			state.phase !== "prepared" &&
-			error instanceof ForceConfigurationChangedError
+			(error instanceof ForceConfigurationChangedError ||
+				isUploadPending(error) ||
+				error instanceof ForceRecoveryPendingError)
 		) {
 			result.completed = false;
 			result.errors.push(createSyncError(error, "", "none", "applying"));
@@ -2526,6 +3103,7 @@ export async function applyForceReplacement(
 /** Authenticate a completed replacement before rebinding an existing device to a recreated root. */
 export async function prepareForceEpochConnection(
 	deps: ForceReplacementDependencies,
+	suspended?: ForceRecovery,
 ): Promise<{
 	epoch: string;
 	snapshot: import("../../crypto/encryption-transition").LocalEncryptionSnapshot;
@@ -2563,8 +3141,9 @@ export async function prepareForceEpochConnection(
 			}
 		}
 	}
-	const canonical =
-		await deps.index.readCanonicalIndexWithCodecIfPresent(codec);
+	const canonical = suspended
+		? await readCompletedSuccessor(deps, suspended, codec, manifest)
+		: await deps.index.readCanonicalIndexWithCodecIfPresent(codec);
 	if (
 		!canonical ||
 		canonical.maintenance ||
@@ -2584,4 +3163,70 @@ export async function prepareForceEpochConnection(
 			profileId: manifest ? "hardened" : null,
 		},
 	};
+}
+
+/** Releasing a saved operation is a local decision, never permission to repair Disk. */
+async function readCompletedSuccessor(
+	deps: ForceReplacementDependencies,
+	state: ForceRecovery,
+	codec: EncryptionCodec | null,
+	manifest: EncryptionManifest | null,
+): Promise<SyncIndex> {
+	const check = () => {
+		if (
+			!state.direct?.canonicalReset ||
+			deps.isCancelled?.() ||
+			deps.getRecovery?.() !== state ||
+			state.remotePath !== deps.settings.remotePath
+		) {
+			throw new ForceRecoveryPendingError();
+		}
+	};
+	const session = deps.index.createStartupReadSession(check, true);
+	try {
+		const root = await deps.client.getResource(
+			state.remotePath,
+			1,
+			0,
+			true,
+		);
+		if (
+			!root?.resource_id ||
+			root.resource_id !== state.rootResourceId ||
+			root.type !== "dir"
+		) {
+			throw new ForceRecoveryPendingError();
+		}
+		const canonical = await session.readWithCodecIfPresent(codec);
+		if (
+			!canonical ||
+			canonical.epoch === state.epoch ||
+			canonical.revision < 3 ||
+			canonical.maintenance ||
+			JSON.stringify(
+				await session.manifest().then((value) => value.manifest),
+			) !== JSON.stringify(manifest)
+		) {
+			throw new ForceRecoveryPendingError();
+		}
+		const finalRoot = await deps.client.getResource(
+			state.remotePath,
+			1,
+			0,
+			true,
+		);
+		const verified = await session.readWithCodecIfPresent(codec);
+		session.assertCurrent();
+		if (
+			finalRoot?.resource_id !== state.rootResourceId ||
+			verified?.epoch !== canonical.epoch ||
+			verified.revision !== canonical.revision ||
+			verified.maintenance
+		) {
+			throw new ForceRecoveryPendingError();
+		}
+		return canonical;
+	} finally {
+		session.close();
+	}
 }

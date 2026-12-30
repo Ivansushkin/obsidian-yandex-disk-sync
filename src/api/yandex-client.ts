@@ -1,3 +1,7 @@
+import type {
+	UploadJournal,
+	UploadReview,
+} from "../sync/local/pending-uploads";
 import type { NativeRequestActivity } from "./read-transport";
 /**
  * HTTP client for Yandex Disk API
@@ -16,6 +20,7 @@ import type { EncryptionCodec } from "../crypto/encryption";
 import { logger } from "../utils/logger";
 import {
 	YandexApiError,
+	UploadPendingError,
 	RemoteHttpError,
 	RemoteReadTimeoutError,
 	RemoteReadInterruptedError,
@@ -34,6 +39,7 @@ export {
 } from "../errors";
 import {
 	encodePathForUrl,
+	isUniqueBackupPath,
 	isProtectedPath,
 	isRootIndexLockPath,
 	normalizePath,
@@ -88,12 +94,34 @@ interface StableRawFileSnapshot {
 	fingerprint: string;
 }
 
+/** Reuse the SHA-256 verified by downloadStableRawFile, hashing only when Disk omitted it. */
+export async function getVerifiedRawSha256(
+	snapshot: StableRawFileSnapshot,
+): Promise<string> {
+	return snapshot.resource?.sha256 || computeSha256(snapshot.raw);
+}
+
 export interface StableLogicalFileSnapshot {
 	content: ArrayBuffer;
+	/** SHA-256 of exactly these plaintext bytes, independent of the provider fingerprint. */
+	readonly sha256: string;
 	resource: YandexResource;
 	fingerprint: string;
 	verifiedRawSha256?: string;
 	verifiedRawHashAlgorithm?: "sha256" | "md5";
+}
+
+/** Check the downloaded bytes against the strongest checksum supplied by Disk. */
+async function matchesResourceBytes(
+	raw: ArrayBuffer,
+	resource: YandexResource,
+): Promise<boolean> {
+	if (resource.sha256) {
+		return (await computeSha256(raw)) === resource.sha256;
+	}
+	return (
+		!resource.md5 || bytesToHex(md5(new Uint8Array(raw))) === resource.md5
+	);
 }
 
 type ApiReadCategory = "manifest" | "index" | "root" | "tree" | "other";
@@ -127,6 +155,50 @@ export class YandexDiskClient {
 	private folderCache: Set<string> = new Set();
 	private encryptionService: EncryptionCodec | null = null;
 	private remotePath = "";
+	private uploadJournal?: UploadJournal;
+	private observedRootId?: string;
+
+	setUploadJournal(journal: UploadJournal): void {
+		this.uploadJournal = journal;
+	}
+
+	/** Resolve in-flight writes before letting any workflow interpret the remote tree. */
+	async recoverPendingUploads(reconcile = false): Promise<void> {
+		const version = this.readConfigurationVersion;
+		await this.uploadJournal?.recover(
+			this.normalizeFolderObservation(this.remotePath),
+			async () => {
+				// This is read-only. The journal verifies the captured physical root,
+				// which can differ from the pre-replacement local binding.
+				this.assertUploadConfiguration(version);
+			},
+			reconcile,
+		);
+	}
+
+	async inspectPendingUploads(
+		assertActive: () => void,
+	): Promise<UploadReview> {
+		const version = this.readConfigurationVersion;
+		if (!this.uploadJournal) {
+			throw new UploadPendingError();
+		}
+		return this.uploadJournal.inspect(
+			this.normalizeFolderObservation(this.remotePath),
+			async () => {
+				assertActive();
+				this.assertUploadConfiguration(version);
+			},
+		);
+	}
+
+	private assertUploadConfiguration(version: number): void {
+		if (version !== this.readConfigurationVersion || this.readsStopped) {
+			throw new RemoteReadInterruptedError();
+		}
+		this.assertWriteInvocation();
+	}
+
 	private readConfigurationVersion = 0;
 	private writeGuard: (() => Promise<void>) | null = null;
 	private readonly invocationWriteGuards = new Set<() => void>();
@@ -314,6 +386,7 @@ export class YandexDiskClient {
 	 * Clear folder cache
 	 */
 	clearFolderCache(): void {
+		this.observedRootId = undefined;
 		this.folderCache.clear();
 	}
 
@@ -332,6 +405,9 @@ export class YandexDiskClient {
 	/** Invalidate a folder observation and every cached descendant. */
 	private invalidateFolder(path: string): void {
 		const normalized = this.normalizeFolderObservation(path);
+		if (normalized === this.normalizeFolderObservation(this.remotePath)) {
+			this.observedRootId = undefined;
+		}
 		if (!normalized) {
 			return;
 		}
@@ -397,7 +473,7 @@ export class YandexDiskClient {
 				"Remote service file changed while being read",
 			);
 		}
-		if (after.sha256 && (await computeSha256(raw)) !== after.sha256) {
+		if (!(await matchesResourceBytes(raw, after))) {
 			if (retryContentMismatch) {
 				return this.downloadStableRawFile(path, before, budget, false);
 			}
@@ -446,33 +522,31 @@ export class YandexDiskClient {
 				"Remote user file changed while being read",
 			);
 		}
-		let verifiedRawSha256: string | undefined;
-		let verifiedRawHashAlgorithm: StableLogicalFileSnapshot["verifiedRawHashAlgorithm"];
-		if (after.sha256) {
-			verifiedRawSha256 = await computeSha256(raw);
-			if (verifiedRawSha256 !== after.sha256) {
-				throw new Error(
-					"Remote user file content hash does not match downloaded bytes",
-				);
-			}
-			verifiedRawHashAlgorithm = "sha256";
-		} else if (after.md5) {
-			if (bytesToHex(md5(new Uint8Array(raw))) !== after.md5) {
-				throw new Error(
-					"Remote user file content hash does not match downloaded bytes",
-				);
-			}
-			verifiedRawHashAlgorithm = "md5";
+		if (!(await matchesResourceBytes(raw, after))) {
+			throw new Error(
+				"Remote user file content hash does not match downloaded bytes",
+			);
 		}
+		const verifiedRawSha256 = after.sha256 || undefined;
+		const verifiedRawHashAlgorithm = after.sha256
+			? "sha256"
+			: after.md5
+				? "md5"
+				: undefined;
 		if (configurationVersion !== this.getReadConfigurationVersion()) {
 			throw new Error("Logical read configuration changed");
 		}
 		const content = await this.decryptContent(raw);
+		const sha256 =
+			content === raw && verifiedRawSha256
+				? verifiedRawSha256
+				: await computeSha256(content);
 		if (configurationVersion !== this.getReadConfigurationVersion()) {
 			throw new Error("Logical read configuration changed");
 		}
 		return {
 			content,
+			sha256,
 			resource: after,
 			fingerprint: afterFingerprint,
 			verifiedRawSha256,
@@ -647,6 +721,12 @@ export class YandexDiskClient {
 			const resource = response.json as YandexResource;
 			if (resource.type === "dir") {
 				this.rememberFolder(path);
+				if (
+					this.normalizeFolderObservation(path) ===
+					this.normalizeFolderObservation(this.remotePath)
+				) {
+					this.observedRootId = resource.resource_id;
+				}
 			}
 			if (raw) {
 				return resource;
@@ -1343,6 +1423,7 @@ export class YandexDiskClient {
 	/**
 	 * Upload file to Yandex Disk.
 	 * When `raw` is true, skips content and path encryption (for metadata files).
+	 * Logical user uploads return the SHA-256 of the body sent on the wire.
 	 *
 	 * Preflight may be skipped for an already observed parent. In either mode,
 	 * a transport 404 or a known missing-parent 409 permits a raw parent GET.
@@ -1355,10 +1436,10 @@ export class YandexDiskClient {
 		skipFolderCheck = false,
 		raw = false,
 		overwrite = true,
-		beforeAttempt?: () => Promise<void>,
+		beforeAttempt?: (stage?: "preflight" | "put") => Promise<void>,
 		confirmAmbiguousResult?: () => Promise<boolean>,
-	): Promise<void> {
-		await beforeAttempt?.();
+	): Promise<string | void> {
+		await beforeAttempt?.("preflight");
 		// Ensure parent folder exists (if not skipped) — derive the parent from
 		// the encrypted target path so encrypted folder segments are created.
 		if (!skipFolderCheck) {
@@ -1367,7 +1448,7 @@ export class YandexDiskClient {
 		let callbackFailed = false;
 		const beforePut = async () => {
 			try {
-				await beforeAttempt?.();
+				await beforeAttempt?.("put");
 				await this.writeGuard?.();
 				this.assertWriteInvocation();
 			} catch (error) {
@@ -1387,7 +1468,7 @@ export class YandexDiskClient {
 			: undefined;
 
 		try {
-			await this.putFile(
+			const rawSha256 = await this.putFile(
 				remotePath,
 				content,
 				raw,
@@ -1396,7 +1477,7 @@ export class YandexDiskClient {
 				confirmUpload,
 			);
 			logger.debug(`Uploaded file: ${remotePath}`);
-			return;
+			return rawSha256;
 		} catch (e) {
 			if (
 				callbackFailed ||
@@ -1422,7 +1503,7 @@ export class YandexDiskClient {
 				skipFolderCheck,
 			});
 			await this.recreateUploadParent(remotePath, raw);
-			await this.putFile(
+			const rawSha256 = await this.putFile(
 				remotePath,
 				content,
 				raw,
@@ -1431,6 +1512,7 @@ export class YandexDiskClient {
 				confirmUpload,
 			);
 			logger.debug(`Uploaded file after folder retry: ${remotePath}`);
+			return rawSha256;
 		}
 	}
 
@@ -1439,18 +1521,21 @@ export class YandexDiskClient {
 		path: string,
 		raw: ArrayBuffer,
 		beforePut: () => Promise<void>,
+		overwrite = true,
+		confirmPublication?: () => Promise<boolean>,
 	): Promise<void> {
 		await this.putFile(
 			path,
 			raw,
 			true,
-			true,
+			overwrite,
 			async () => {
 				await this.writeGuard?.();
 				await beforePut();
 			},
 			undefined,
 			0,
+			confirmPublication,
 		);
 	}
 
@@ -1532,80 +1617,281 @@ export class YandexDiskClient {
 		beforeAttempt: () => Promise<void>,
 		confirmAmbiguousResult?: () => Promise<boolean>,
 		retries = this.maxRetries,
-	): Promise<void> {
+		confirmPublication?: () => Promise<boolean>,
+	): Promise<string | undefined> {
+		const version = this.readConfigurationVersion;
 		const bytes =
 			typeof content === "string"
-				? new TextEncoder().encode(content)
-				: new Uint8Array(content);
-
-		const bodyContent = raw
-			? bytes.buffer
-			: await this.encryptContent(bytes.buffer);
-
-		// Get upload link with optionally encrypted path
-		const uploadLink = await this.getUploadLink(remotePath, overwrite, raw);
-
-		let lastError: Error | null = null;
-		for (let attempt = 0; attempt <= retries; attempt++) {
-			await beforeAttempt();
-			this.assertWriteInvocation();
-			const startedAt = Date.now();
+				? new TextEncoder().encode(content).buffer
+				: content;
+		const bodyContent = raw ? bytes : await this.encryptContent(bytes);
+		const path = raw ? remotePath : await this.encryptFilePath(remotePath);
+		const onlineAtAdmission = globalThis.navigator?.onLine;
+		const uploadLink = await this.getUploadLink(path, overwrite, true);
+		const root = this.normalizeFolderObservation(this.remotePath);
+		const relative = toLocalPath(path, root);
+		const kind = relative.startsWith(".backup/")
+			? "archive"
+			: this.getDownloadResourceKind(path);
+		const sha256 =
+			this.uploadJournal || (!raw && kind === "user")
+				? await computeSha256(bodyContent)
+				: undefined;
+		const plain =
+			sha256 && bytes !== bodyContent && kind === "user"
+				? await computeSha256(bytes)
+				: sha256;
+		this.assertUploadConfiguration(version);
+		const intent = await this.uploadJournal?.begin(
+			{
+				path: this.normalizeFolderObservation(path),
+				remotePath: root,
+				rawSha256: sha256!,
+				kind:
+					kind === "canonical"
+						? "index"
+						: kind === "user"
+							? "file"
+							: kind,
+			},
+			remotePath,
+			plain!,
+			bytes.byteLength,
+			this.observedRootId,
+			kind === "canonical" || (!raw && !confirmAmbiguousResult)
+				? "serial"
+				: raw && !overwrite
+					? "raw-exclusive"
+					: "batch",
+		);
+		let pending = false;
+		let acknowledged = false;
+		// All retries share one reservation. A later success cannot disprove a delayed earlier PUT.
+		let uncertain = false;
+		let retryParent = false;
+		const assertCurrent = async () => {
+			await this.writeGuard?.();
+			this.assertUploadConfiguration(version);
+		};
+		// A transport failure can mean that Disk already accepted the bytes.
+		// The final Force PUT replaces its own marker, so its owner verifies
+		// the committed generation instead of requiring a stale write guard.
+		const confirmDispatch = async (lostResponse?: NetworkRequestError) => {
+			pending = true;
+			if (intent && !lostResponse) {
+				await this.uploadJournal!.recordAcceptance(intent);
+			}
 			try {
-				const response = await this.requestNative({
-					url: uploadLink.href,
-					method: "PUT",
-					body: bodyContent,
-					throw: false,
-				});
-				if (response.status >= 200 && response.status < 300) {
+				this.assertUploadConfiguration(version);
+				const confirmed = confirmPublication
+					? await confirmPublication()
+					: (await this.confirmAcceptedUpload(
+							path,
+							sha256 ?? (await computeSha256(bodyContent)),
+							assertCurrent,
+						)) &&
+						(!confirmAmbiguousResult ||
+							(await confirmAmbiguousResult()));
+				if (confirmed) {
+					if (!confirmPublication) {
+						await assertCurrent();
+					}
+					this.assertUploadConfiguration(version);
+					pending = false;
+					acknowledged = true;
 					return;
 				}
-
-				const errorData = this.readProviderError(response);
-				const error = new YandexApiError(
-					errorData?.description || `Upload HTTP ${response.status}`,
-					response.status,
-					errorData?.error,
-				);
-				throw error;
-			} catch (e) {
-				lastError = e as Error;
-				const decision = this.recovery(e, "put", retries - attempt);
-				if (decision.confirm) {
-					const context = {
-						stage: "upload",
-						action: "put" as const,
-						requestState: "completed" as const,
-						outcome: "write-unconfirmed" as const,
-						durationMs: Date.now() - startedAt,
-					};
-					withFailureContext(e, context);
-					logger.warn("PUT response requires verification", {
-						error: new OperationFailure(e, context),
-						attempt: attempt + 1,
-					});
-					try {
-						if (await confirmAmbiguousResult?.()) {
-							return;
-						}
-					} catch (verificationError) {
-						throw withFailureContext(verificationError, {
-							...context,
-							stage: "upload-verification",
-						});
-					}
-				}
-				if (!decision.retry) {
-					break;
+			} catch (error) {
+				// Keep the original read error for ordinary retries and connectivity diagnostics.
+				if (
+					lostResponse &&
+					confirmAmbiguousResult &&
+					error instanceof NetworkRequestError
+				) {
+					throw error;
 				}
 			}
-			await this.waitBeforeRetry(
-				this.getRetryDelay(attempt),
-				attempt,
-				"upload",
-			);
+			throw new UploadPendingError();
+		};
+		try {
+			let lastError: Error | null = null;
+			for (let attempt = 0; attempt <= retries; attempt++) {
+				await beforeAttempt();
+				this.uploadJournal?.assertAvailable();
+				this.assertUploadConfiguration(version);
+				if (
+					onlineAtAdmission &&
+					globalThis.navigator?.onLine === false
+				) {
+					// No request was dispatched, so the journal can release this intent.
+					throw new NetworkRequestError(
+						new Error("Connection lost before upload"),
+					);
+				}
+
+				const startedAt = Date.now();
+				try {
+					const response = await this.requestNative({
+						url: uploadLink.href,
+						method: "PUT",
+						body: bodyContent,
+						throw: false,
+					});
+					if (response.status === 202) {
+						// Another writer can supply identical bytes before this PUT takes effect.
+						uncertain = true;
+						await confirmDispatch();
+						return sha256;
+					}
+					if (response.status >= 200 && response.status < 300) {
+						acknowledged = true;
+						return sha256;
+					}
+
+					const errorData = this.readProviderError(response);
+					retryParent =
+						response.status === 404 ||
+						(response.status === 409 &&
+							errorData?.error === "DiskPathDoesntExistsError");
+					if (
+						!retryParent &&
+						![400, 401, 403, 409, 413, 423, 429, 507].includes(
+							response.status,
+						)
+					) {
+						uncertain = true;
+					}
+					const error = new YandexApiError(
+						errorData?.description ||
+							`Upload HTTP ${response.status}`,
+						response.status,
+						errorData?.error,
+					);
+					throw error;
+				} catch (e) {
+					if (pending) {
+						throw e;
+					}
+					if (intent && e instanceof NetworkRequestError) {
+						uncertain = true;
+						if (
+							kind === "user" &&
+							!raw &&
+							!confirmAmbiguousResult
+						) {
+							// Exact bytes resolve transport only. Realtime still needs a fresh
+							// logical FIFO check before it can acknowledge this mutation.
+							await confirmDispatch(e);
+							throw e;
+						}
+						// A competing index prevents our exclusive creation. Its owner
+						// must still parse and validate the winner.
+						if (kind === "canonical" && !overwrite) {
+							pending = true;
+							try {
+								if (await this.getResource(path, 1, 0, true)) {
+									pending = false;
+								}
+							} catch {
+								throw new UploadPendingError();
+							}
+							if (!pending) {
+								throw e;
+							}
+						}
+						await confirmDispatch(e);
+						return sha256;
+					}
+					lastError = e as Error;
+					const decision = this.recovery(e, "put", retries - attempt);
+					if (decision.confirm) {
+						const context = {
+							stage: "upload",
+							action: "put" as const,
+							requestState: "completed" as const,
+							outcome: "write-unconfirmed" as const,
+							durationMs: Date.now() - startedAt,
+						};
+						withFailureContext(e, context);
+						logger.warn("PUT response requires verification", {
+							error: new OperationFailure(e, context),
+							attempt: attempt + 1,
+						});
+						try {
+							if (await confirmAmbiguousResult?.()) {
+								return sha256;
+							}
+						} catch (verificationError) {
+							throw withFailureContext(verificationError, {
+								...context,
+								stage: "upload-verification",
+							});
+						}
+					}
+					if (!decision.retry) {
+						break;
+					}
+				}
+				await this.waitBeforeRetry(
+					this.getRetryDelay(attempt),
+					attempt,
+					"upload",
+				);
+			}
+			throw lastError || new Error("Upload failed");
+		} finally {
+			if (intent) {
+				const exclusiveBackup =
+					raw &&
+					!overwrite &&
+					kind === "archive" &&
+					isUniqueBackupPath(relative);
+				await this.uploadJournal!.release(
+					intent.id,
+					pending && !exclusiveBackup,
+					!acknowledged || isRootIndexLockPath(relative),
+					uncertain
+						? "unknown"
+						: acknowledged
+							? "written"
+							: retryParent
+								? "retry-parent"
+								: "unused",
+				);
+			}
 		}
-		throw lastError || new Error("Upload failed");
+	}
+
+	/** A 202 body is optional. Only stable bytes at the exact physical path can confirm the transfer. */
+	async confirmAcceptedUpload(
+		path: string,
+		rawSha256: string,
+		assertCurrent: () => Promise<void>,
+	): Promise<boolean> {
+		const budget = this.createDownloadBudget();
+		for (let attempt = 0; attempt < 2; attempt++) {
+			if (attempt) {
+				await this.sleepBeforeReadRetry(
+					Math.min(500, this.retryDelay),
+					budget,
+				);
+			}
+			await assertCurrent();
+			const snapshot = await this.downloadStableRawFile(
+				path,
+				undefined,
+				budget,
+			);
+			const matches =
+				snapshot &&
+				(await getVerifiedRawSha256(snapshot)) === rawSha256;
+			await assertCurrent();
+			this.remainingReadTime(budget, "upload verification");
+			if (matches) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/**
@@ -1932,11 +2218,13 @@ export class YandexDiskClient {
 		let lastError: Error | null = null;
 
 		for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
-			if (beforeAttempt) {
-				await beforeAttempt();
-			}
 			if (method !== "GET") {
+				this.uploadJournal?.assertAvailable();
 				await this.writeGuard?.();
+			}
+			await beforeAttempt?.();
+			if (method !== "GET") {
+				this.uploadJournal?.assertAvailable();
 				this.assertWriteInvocation();
 			}
 			const startedAt = Date.now();

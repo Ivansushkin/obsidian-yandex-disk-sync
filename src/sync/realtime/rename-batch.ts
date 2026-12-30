@@ -1,7 +1,7 @@
 import type { FileMetadata, PendingMutation, SyncIndex } from "../../types";
 import { computeSha256 } from "../../utils/hash-utils";
 import { logger } from "../../utils/logger";
-import { getAncestorDirectoriesDeepestFirst } from "../../utils/path-utils";
+import { getAncestorDirectories } from "../../utils/path-utils";
 import { runWithConcurrencySettled } from "../../utils/semaphore";
 import { isPathInsideFolder } from "../canonical/mutation-rules";
 import { planFolderMove, stageFolderMove } from "../files/folder-mutations";
@@ -41,6 +41,8 @@ export function independentRenamePrefix(
 	const roots = new Set<string>();
 	const ancestors = new Set<string>();
 	for (const event of events.slice(0, MAX_RENAME_BATCH_EVENTS)) {
+		const paths = [event.path, event.targetPath];
+		const parents = getAncestorDirectories(paths);
 		if (
 			!event.id ||
 			event.mutationId ||
@@ -55,23 +57,17 @@ export function independentRenamePrefix(
 					event.baseRevision !== selected[0]!.baseRevision)) ||
 			isPathInsideFolder(event.path, event.targetPath) ||
 			isPathInsideFolder(event.targetPath, event.path) ||
-			[event.path, event.targetPath].some(
-				(path) =>
-					roots.has(path) ||
-					ancestors.has(path) ||
-					getAncestorDirectoriesDeepestFirst([path]).some((parent) =>
-						roots.has(parent),
-					),
-			)
+			paths.some((path) => roots.has(path) || ancestors.has(path)) ||
+			[...parents].some((parent) => roots.has(parent))
 		) {
 			break;
 		}
 		selected.push(event);
-		for (const path of [event.path, event.targetPath]) {
+		for (const path of paths) {
 			roots.add(path);
-			for (const parent of getAncestorDirectoriesDeepestFirst([path])) {
-				ancestors.add(parent);
-			}
+		}
+		for (const parent of parents) {
+			ancestors.add(parent);
 		}
 	}
 	return selected;
@@ -84,12 +80,13 @@ async function prepareRenames(
 	canonical: SyncIndex,
 ): Promise<PreparedRename[]> {
 	const prepared: PreparedRename[] = [];
-	const localFiles = deps.vaultAdapter.getAllSyncableFiles();
+	let localFiles: string[] | undefined;
 	for (const event of events) {
 		if (
 			event.epoch !== canonical.epoch ||
-			!deps.vaultAdapter.shouldSync(event.path) ||
-			!deps.vaultAdapter.shouldSync(event.targetPath) ||
+			(event.kind === "folder" &&
+				(!deps.vaultAdapter.shouldSync(event.path) ||
+					!deps.vaultAdapter.shouldSync(event.targetPath))) ||
 			canonical.files[event.targetPath]
 		) {
 			break;
@@ -120,9 +117,10 @@ async function prepareRenames(
 				...pair,
 				metadata: canonical.files[pair.fromPath]!,
 			}));
+			localFiles ??= await deps.vaultAdapter.listSyncablePaths();
 			if (
 				localFiles.filter((file) =>
-					isPathInsideFolder(file.path, event.targetPath),
+					isPathInsideFolder(file, event.targetPath),
 				).length !== pairs.length
 			) {
 				break;
@@ -151,7 +149,7 @@ async function prepareRenames(
 					event.baseRevision,
 					deps.settings.deviceId,
 				) ||
-				!deps.vaultAdapter.fileExists(pair.toPath)
+				!(await deps.vaultAdapter.fileExists(pair.toPath))
 			) {
 				eligible = false;
 				break;

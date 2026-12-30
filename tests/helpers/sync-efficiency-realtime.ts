@@ -5,7 +5,7 @@ import type {
 	FileRenameOutcome,
 	UploadCausalReceipt,
 } from "../../src/sync/realtime/rules";
-import { bytes } from "./sync-flow";
+import { UploadRefused, bytes } from "./sync-flow";
 import { setup, measure, counters, awaitRealtime } from "./sync-efficiency";
 
 type Context = Awaited<ReturnType<typeof setup>>;
@@ -216,7 +216,9 @@ export async function runRealtimeBoundaries() {
 				) {
 					failed = true;
 					ctx.current.engine.pause();
-					throw new Error("Synthetic offline before user PUT");
+					throw new UploadRefused(
+						"Synthetic offline before user PUT",
+					);
 				}
 			};
 			edit("note-3.md", "offline first");
@@ -232,12 +234,19 @@ export async function runRealtimeBoundaries() {
 			const saved = ctx.current.lastSaved();
 			assert.equal(saved.pendingWatcherEvents.length, 2);
 			assert.equal(saved.pendingMutations.length, 2);
-			assert.deepEqual(await ctx.canonical(), before);
+			const reserved = await ctx.canonical();
+			assert.deepEqual(reserved.files, before.files);
+			assert.deepEqual(
+				reserved.appliedMutationSeq,
+				before.appliedMutationSeq,
+			);
+			assert.equal(reserved.uploadIntents?.length, 2);
+			assert.equal(reserved.revision, before.revision + 1);
 			assert.equal(metrics.bodies["PUT.user"] ?? 0, 0);
 			assert.equal(
 				metrics.requests["GET.uploadLink"],
-				1,
-				"No suffix write after failure",
+				2,
+				"One index reservation and one user upload link, no suffix write",
 			);
 			rows.push({
 				scenario: "offline-stopped",
@@ -249,7 +258,8 @@ export async function runRealtimeBoundaries() {
 					0,
 				),
 				outcomes: {
-					canonicalUnchanged: true,
+					canonicalUnchanged: false,
+					logicalFilesUnchanged: true,
 					durableEvents: 2,
 					durableMutations: 2,
 					noSuffixWrite: true,

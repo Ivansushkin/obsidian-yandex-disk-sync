@@ -89,9 +89,19 @@ export function getPhysicalResourceFingerprint(
 	);
 }
 
-/**
- * Match any supported fingerprint persisted for a physical resource.
- */
+/** Only content hashes prove a physical file is unchanged across an overwrite. */
+export function matchesPhysicalContentHash(
+	expected: string | undefined,
+	resource: YandexResource | null,
+): boolean {
+	return (
+		!!expected &&
+		resource?.type === "file" &&
+		(expected === resource.sha256 || expected === resource.md5)
+	);
+}
+
+/** Match any supported fingerprint persisted for a physical resource. */
 export function matchesPhysicalResourceFingerprint(
 	expected: string | undefined,
 	resource: YandexResource | null,
@@ -116,10 +126,7 @@ export function matchesListedFile(
 		return false;
 	}
 	const expected = listed.remoteFingerprint;
-	if (
-		expected &&
-		(expected === resource.sha256 || expected === resource.md5)
-	) {
+	if (matchesPhysicalContentHash(expected, resource)) {
 		return true;
 	}
 	return (

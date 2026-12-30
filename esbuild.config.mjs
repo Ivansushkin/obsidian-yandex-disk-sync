@@ -6,7 +6,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import {
 	readLocalOAuthSecret,
-	readLocalPluginPath,
+	readLocalPluginPaths,
 } from "./scripts/local-build-env.mjs";
 
 const banner = `/*
@@ -23,10 +23,12 @@ if (prod && !oauthClientSecret) {
 	);
 }
 
-// Пути для сборки
 const BUILD_DIR = "./build";
-const TEST_VAULT_PLUGIN_DIR =
-	process.env.CI === "true" ? null : readLocalPluginPath();
+const assets = ["manifest.json", "styles.css"];
+const pluginDirs =
+	process.env.CI === "true" || process.argv.includes("--no-install")
+		? []
+		: readLocalPluginPaths();
 const buildIdentityPlugin = {
 	name: "build-identity",
 	setup(build) {
@@ -60,63 +62,46 @@ const buildIdentityPlugin = {
 			return {
 				contents: `export const SYNC_BUILD_ID = ${JSON.stringify(buildId)};`,
 				loader: "ts",
-				watchFiles: sourceFiles,
+				watchFiles: [...sourceFiles, ...assets],
 				watchDirs: sourceWatchDirectories,
 			};
 		});
 	},
 };
 
-// Файлы для копирования
-const FILES_TO_COPY = ["manifest.json", "styles.css"];
-
-/**
- * Копирование файлов после сборки
- */
-function copyFiles(destDir) {
-	// Создаём директории если не существуют
-	if (!fs.existsSync(BUILD_DIR)) {
-		fs.mkdirSync(BUILD_DIR, { recursive: true });
-	}
-	if (destDir && !fs.existsSync(destDir)) {
-		fs.mkdirSync(destDir, { recursive: true });
-	}
-
-	// Копируем main.js
-	const mainJsSource = path.join(BUILD_DIR, "main.js");
-	if (fs.existsSync(mainJsSource)) {
-		if (destDir) {
-			fs.copyFileSync(mainJsSource, path.join(destDir, "main.js"));
-			console.log(`Copied main.js to ${destDir}`);
-		}
-	}
-
-	// Копируем остальные файлы
-	for (const file of FILES_TO_COPY) {
-		const sourcePath = path.join(".", file);
-		if (fs.existsSync(sourcePath)) {
-			// Копируем в build директорию
-			fs.copyFileSync(sourcePath, path.join(BUILD_DIR, file));
-			console.log(`Copied ${file} to ${BUILD_DIR}`);
-			// Копируем в тестовый vault если указан
-			if (destDir) {
-				fs.copyFileSync(sourcePath, path.join(destDir, file));
-				console.log(`Copied ${file} to ${destDir}`);
-			}
-		}
-	}
-}
-
-/**
- * Плагин для копирования файлов после сборки
- */
+/** Complete the build first, then attempt each installation independently. */
 const copyPlugin = {
 	name: "copy-plugin",
 	setup(build) {
-		build.onEnd((result) => {
-			if (result.errors.length === 0) {
-				copyFiles(TEST_VAULT_PLUGIN_DIR);
+		build.onEnd(({ errors }) => {
+			if (errors.length) {
+				return;
 			}
+			for (const file of assets) {
+				fs.copyFileSync(file, path.join(BUILD_DIR, file));
+			}
+			const installErrors = [];
+			for (const [index, dir] of pluginDirs.entries()) {
+				try {
+					fs.mkdirSync(dir, { recursive: true });
+					for (const file of [...assets, "main.js"]) {
+						fs.copyFileSync(
+							path.join(BUILD_DIR, file),
+							path.join(dir, file),
+						);
+					}
+				} catch (error) {
+					installErrors.push({
+						text: `Plugin destination #${index + 1} may be partially updated (${error.code ?? "copy failed"}).`,
+					});
+				}
+			}
+			if (pluginDirs.length) {
+				console.log(
+					`Installed Yandex Disk Sync to ${pluginDirs.length - installErrors.length} of ${pluginDirs.length} destinations.`,
+				);
+			}
+			return { errors: installErrors };
 		});
 	},
 };

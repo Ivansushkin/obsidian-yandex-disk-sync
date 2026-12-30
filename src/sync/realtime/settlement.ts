@@ -14,7 +14,7 @@ interface SettlementPorts {
 	acknowledgeEvents(ids: string[]): void;
 	waitForPersistence(): Promise<void>;
 	observeEpochReplacement(): void;
-	deferRenameToFull(eventId: string): boolean;
+	deferEventToFull(eventId: string): boolean;
 }
 
 /** Settle single and batched replay outcomes against the watcher's live queue. */
@@ -28,6 +28,10 @@ export class WatcherSettlement {
 		lifecycle?: SyncLifecycleContext,
 	): Promise<void> {
 		this.ports.applyBatchResult(result);
+		for (const id of result.deferredDeleteIds ?? []) {
+			this.ports.deferEventToFull(id);
+		}
+		replayResult.requiresFullSync ??= result.requiresFullSync;
 		replayResult.completed.push(...result.completed);
 		replayResult.superseded.push(...result.superseded);
 		replayResult.retry.push(...result.retry);
@@ -51,6 +55,12 @@ export class WatcherSettlement {
 	): Promise<void> {
 		if (outcome.requiresFullSync === "epoch-replaced") {
 			this.ports.observeEpochReplacement();
+		}
+		if (outcome.requiresFullSync === "reconcile-rename" && replayResult) {
+			if (!this.ports.deferEventToFull(event.id)) {
+				replayResult.requiresFullSync = outcome.requiresFullSync;
+			}
+			return;
 		}
 		const successor = this.ports
 			.getEvents()
@@ -87,7 +97,7 @@ export class WatcherSettlement {
 			outcome.status === "retry" &&
 			!outcome.remoteStarted &&
 			outcome.reason === "target-missing-before-remote" &&
-			this.ports.deferRenameToFull(event.id)
+			this.ports.deferEventToFull(event.id)
 		) {
 			logger.info("Watcher rename awaits post-full settlement", {
 				sessionId: lifecycle?.sessionId ?? null,
@@ -147,6 +157,12 @@ export class WatcherSettlement {
 	): Promise<void> {
 		const id = event.id;
 		if (!id) {
+			return;
+		}
+		if (outcome.requiresFullSync) {
+			if (!this.ports.deferEventToFull(id)) {
+				replayResult.requiresFullSync = outcome.requiresFullSync;
+			}
 			return;
 		}
 		if (outcome.status === "retry") {

@@ -15,28 +15,43 @@ import { joinPath } from "../../utils/path-utils";
 import { setRecordValue } from "../../utils/record-utils";
 import {
 	getPhysicalResourceFingerprint,
-	matchesPhysicalResourceFingerprint,
+	matchesPhysicalContentHash,
 } from "../../utils/resource-fingerprint";
-import { IndexManager } from "../canonical/manager";
-import { canApplyDestructiveFolderMutation } from "../canonical/mutation-rules";
+import { sameIndexValue } from "../canonical/transaction-rules";
+import {
+	IndexManager,
+	RemoteIndexConcurrentModificationError,
+} from "../canonical/manager";
+import {
+	canApplyDestructiveFolderMutation,
+	isPathInsideFolder,
+} from "../canonical/mutation-rules";
 import type { IndexSaveCallback, SyncGuardResult } from "../contracts";
-import { createConfirmedBaseline } from "../local/baseline-rules";
+import {
+	createConfirmedBaseline,
+	sameLogicalState,
+} from "../local/baseline-rules";
 import {
 	classifyPostFullRename,
 	selectFileRenamePlan,
 	wasMutationApplied,
 	wasPendingPutAccepted,
 	wasRenameSourceCausallyLive,
-	type DurableFileRenameEvent,
+	type DurableRenameEvent,
+	type DurableFolderDeleteEvent,
 	type FileRenameOutcome,
 	type WatcherCausalContext,
 } from "../realtime/rules";
+import { stageRealtimeDeletion } from "../realtime/batch";
 import * as reconcileAcceptedUploads from "../reconciliation/accepted-uploads";
 import * as syncReconciliation from "../reconciliation/commits";
 import * as reconciliationContext from "../reconciliation/context";
 import * as fileOperations from "./operations";
 import * as remoteMoves from "./remote-moves";
-import { settleMovePredecessors } from "./move-predecessors";
+import {
+	materializeMovePut,
+	settleMovePredecessors,
+} from "./move-predecessors";
 export interface Dependencies {
 	assertActive: () => void;
 	getWatcherCausalContext: () => WatcherCausalContext;
@@ -132,6 +147,33 @@ export function stageFileMove(
 	return { mutation, physicalMove };
 }
 
+/** Bind both receipt verification and exclusive creation to the selected target. */
+async function assertRenameTarget(
+	deps: Dependencies,
+	path: string,
+	epoch: string | null,
+	target?: FileMetadata,
+): Promise<void> {
+	const guard = await deps.getSyncGuardResult(
+		false,
+		deps.realtimeGuardValidationToken,
+	);
+	const current = await deps.indexManager.readCanonicalIndex();
+	deps.assertActive();
+	if (guard.blockReason) {
+		throw new Error(guard.blockReason);
+	}
+	if (
+		current.maintenance ||
+		current.epoch !== epoch ||
+		!sameIndexValue(current.files[path], target)
+	) {
+		throw new RemoteIndexConcurrentModificationError(
+			"Rename target authority changed",
+		);
+	}
+}
+
 /** Resolve a causal rename while retaining unfinished physical moves for recovery. */
 export async function renameFileNow(
 	deps: Dependencies,
@@ -210,22 +252,27 @@ export async function renameFileNow(
 			sourceIsSettled
 		) {
 			const remotePath = joinPath(deps.settings.remotePath, newPath);
-			const physical =
+			let physical =
 				await deps.yandexClient.getLogicalResource(remotePath);
-			let physicalMatches =
-				physical !== null &&
-				canonicalTarget.remoteFingerprint !== undefined &&
-				matchesPhysicalResourceFingerprint(
-					canonicalTarget.remoteFingerprint,
+			const expected = canonicalTarget.remoteFingerprint;
+			if (physical && !matchesPhysicalContentHash(expected, physical)) {
+				const verified = await fileOperations.readUploadedSnapshot(
+					deps.fileOperations,
+					newPath,
+					sha256,
+					() =>
+						assertRenameTarget(
+							deps,
+							newPath,
+							canonical.epoch,
+							canonicalTarget,
+						),
+					validationToken,
 					physical,
 				);
-			if (physical && !canonicalTarget.remoteFingerprint) {
-				const remoteContent =
-					await deps.yandexClient.downloadFile(remotePath);
-				physicalMatches =
-					(await computeSha256(remoteContent)) === sha256;
+				physical = verified?.resource ?? null;
 			}
-			if (physical && physicalMatches) {
+			if (physical) {
 				setRecordValue(
 					deps.indexManager.getRemoteIndex().files,
 					newPath,
@@ -349,14 +396,12 @@ export async function renameFileNow(
 			const remoteSource = joinPath(deps.settings.remotePath, oldPath);
 			let uploaded =
 				await deps.yandexClient.downloadStableLogicalFile(remoteSource);
-			let uploadedSha = uploaded
-				? await computeSha256(uploaded.content)
-				: null;
+
 			deps.assertActive();
 			if (
 				uploaded &&
-				uploadedSha !== pendingPut.sha256 &&
-				uploadedSha !== canonicalSource?.sha256
+				uploaded?.sha256 !== pendingPut.sha256 &&
+				uploaded.sha256 !== canonicalSource?.sha256
 			) {
 				const committed = await putRenamedUnsyncedFile(
 					deps,
@@ -381,9 +426,8 @@ export async function renameFileNow(
 				};
 			}
 			if (
-				uploadedSha !== pendingPut.sha256 &&
-				(uploadedSha === null ||
-					uploadedSha === canonicalSource?.sha256) &&
+				uploaded?.sha256 !== pendingPut.sha256 &&
+				(!uploaded || uploaded.sha256 === canonicalSource?.sha256) &&
 				pendingPut.seq ===
 					(canonical.appliedMutationSeq[deps.settings.deviceId] ??
 						0) +
@@ -418,53 +462,22 @@ export async function renameFileNow(
 					await deps.indexSaveCallback();
 				}
 				deps.assertActive();
-				await fileOperations.materializeUploadedFile(
+				await materializeMovePut(
 					deps.fileOperations,
-					oldPath,
+					retained,
 					{ content, sha256 },
+					expectedSource,
+					assertAuthority,
 					false,
-					false,
-					async () => {
-						await assertAuthority();
-						const physical =
-							await deps.yandexClient.getLogicalResource(
-								remoteSource,
-							);
-						deps.assertActive();
-						if (
-							expectedSource
-								? !matchesPhysicalResourceFingerprint(
-										getPhysicalResourceFingerprint(
-											expectedSource,
-										) ?? undefined,
-										physical,
-									)
-								: physical !== null
-						) {
-							throw new Error(
-								"Source put recovery physical identity changed",
-							);
-						}
-					},
-					() =>
-						fileOperations.confirmUploadedSnapshot(
-							deps.fileOperations,
-							oldPath,
-							sha256,
-							assertAuthority,
-							validationToken,
-						),
 				);
 				uploaded =
 					await deps.yandexClient.downloadStableLogicalFile(
 						remoteSource,
 					);
-				uploadedSha = uploaded
-					? await computeSha256(uploaded.content)
-					: null;
+
 				deps.assertActive();
 			}
-			if (!uploaded || uploadedSha !== recoveryPut.sha256) {
+			if (!uploaded || uploaded.sha256 !== recoveryPut.sha256) {
 				return {
 					status: "retry",
 					canonicalRevision: null,
@@ -478,7 +491,7 @@ export async function renameFileNow(
 				oldPath,
 				{
 					path: oldPath,
-					sha256: uploadedSha,
+					sha256: uploaded.sha256,
 					size: uploaded.content.byteLength,
 					mtime: oldLocalMeta?.mtime ?? mtime,
 					syncedAt: Date.now(),
@@ -519,10 +532,7 @@ export async function renameFileNow(
 				[
 					{
 						path: oldPath,
-						snapshot: {
-							content: uploaded.content,
-							sha256: uploadedSha,
-						},
+						snapshot: uploaded,
 					},
 				],
 				proof,
@@ -538,7 +548,7 @@ export async function renameFileNow(
 			return await renameFileNow(deps, oldPath, newPath, {
 				...context,
 				baseRevision:
-					acceptedSource?.sha256 === uploadedSha &&
+					acceptedSource?.sha256 === uploaded.sha256 &&
 					acceptedSource.lastModifiedBy === deps.settings.deviceId &&
 					acceptedSource.mutationSeq === pendingPut.seq
 						? committed.revision
@@ -613,6 +623,16 @@ export async function renameFileNow(
 		if (deps.indexSaveCallback) {
 			await deps.indexSaveCallback();
 		}
+		if (e instanceof RemoteIndexConcurrentModificationError) {
+			return {
+				status: "retry",
+				canonicalRevision: null,
+				epoch: context.epoch,
+				remoteStarted: true,
+				requiresFullSync: "reconcile-rename",
+				reason: "rename-needs-reconciliation",
+			};
+		}
 		logger.error(`Error renaming file ${oldPath}:`, { error: e });
 		throw e;
 	}
@@ -633,7 +653,7 @@ async function captureRenameTarget(
 ): Promise<RenameTargetSnapshot | FileRenameOutcome | undefined> {
 	let targetSnapshot: RenameTargetSnapshot | undefined;
 	if (deps.vaultAdapter.shouldSync(newPath)) {
-		if (!deps.vaultAdapter.fileExists(newPath)) {
+		if (!(await deps.vaultAdapter.fileExists(newPath))) {
 			return {
 				status: "retry",
 				canonicalRevision: null,
@@ -673,79 +693,139 @@ async function deleteExcludedRenameSource(
 	oldPath: string,
 	context: WatcherCausalContext,
 ): Promise<FileRenameOutcome> {
-	let retryFailure: FailureSummary | undefined;
-	if (deps.vaultAdapter.shouldSync(oldPath)) {
-		const mutation = deps.indexManager.enqueueMutation(
-			"delete-file",
-			oldPath,
-			context,
-		);
-		deps.indexManager.markRemoteFileDeleted(
-			oldPath,
-			undefined,
-			mutation.baseRevision ?? 0,
-			mutation.seq,
-		);
-		deps.indexManager.enqueuePhysicalAction("delete-remote", oldPath, {
-			expectedFingerprint:
-				deps.indexManager.getRemoteIndex().files[oldPath]
-					?.remoteFingerprint,
-			origin: "exact-delete",
-		});
-		deps.indexManager.stageMutation(mutation);
-		if (
-			!(await syncReconciliation.saveRemoteIndexBestEffort(
-				deps.syncReconciliation,
-				undefined,
-				(failure) => {
-					retryFailure = failure;
-				},
-			))
-		) {
-			return {
-				status: "retry",
-				plan: "delete-source",
-				canonicalRevision: deps.indexManager.getRemoteIndex().revision,
-				epoch: deps.indexManager.getRemoteIndex().epoch,
-				reason: deps.epochReplacementPending
-					? "epoch-replaced"
-					: "canonical-commit-not-confirmed",
-				remoteStarted: true,
-				retryFailure,
-				requiresFullSync: deps.epochReplacementPending
-					? "epoch-replaced"
-					: undefined,
-			};
-		}
-		const cleanup = await fileOperations.deleteRemoteFile(
-			deps.fileOperations,
-			oldPath,
-		);
-		if (cleanup === "deferred") {
-			if (deps.indexSaveCallback) {
-				await deps.indexSaveCallback();
-			}
-			return {
-				status: "retry",
-				plan: "delete-source",
-				canonicalRevision: deps.indexManager.getRemoteIndex().revision,
-				epoch: deps.indexManager.getRemoteIndex().epoch,
-				reason: "physical-cleanup-pending",
-				remoteStarted: true,
-			};
-		}
-		deps.indexManager.confirmMutation(mutation.id);
-		if (deps.indexSaveCallback) {
-			await deps.indexSaveCallback();
-		}
-	}
-	return {
-		status: "completed",
-		plan: "delete-source",
-		canonicalRevision: deps.indexManager.getRemoteIndex().revision,
-		epoch: deps.indexManager.getRemoteIndex().epoch,
+	const index = deps.indexManager;
+	const current = () => ({
+		plan: "delete-source" as const,
+		canonicalRevision: index.getRemoteIndex().revision,
+		epoch: index.getRemoteIndex().epoch,
 		remoteStarted: true,
+	});
+	if (!deps.vaultAdapter.shouldSync(oldPath)) {
+		return { ...current(), status: "superseded" };
+	}
+	const canonical = await index.refreshCanonicalForMutation();
+	deps.assertActive();
+	const reconcile: FileRenameOutcome = {
+		...current(),
+		status: "retry",
+		requiresFullSync: "reconcile-rename",
+		reason: "source-needs-reconciliation",
 	};
+	if (context.epoch !== canonical.epoch) {
+		return { ...reconcile, requiresFullSync: "epoch-replaced" };
+	}
+	if (canonical.maintenance) {
+		return reconcile;
+	}
+	const pending = index.getPendingMutations();
+	const previous = pending.find(
+		(item) =>
+			item.type === "delete-file" &&
+			item.path === oldPath &&
+			item.epoch === context.epoch &&
+			item.id === context.mutationId &&
+			item.seq === context.mutationSeq &&
+			!wasMutationApplied(item, canonical.appliedMutationSeq),
+	);
+	const baseline = index.getLocalIndex().files[oldPath];
+	const source = canonical.files[oldPath];
+	const recreated = await deps.vaultAdapter.fileExists(oldPath);
+	deps.assertActive();
+	const successor =
+		source &&
+		!source.deleted &&
+		source.lastModifiedBy !== deps.settings.deviceId &&
+		context.baseRevision !== null &&
+		(source.changedRevision ?? 0) > context.baseRevision;
+	if (successor || recreated) {
+		// A failed commit may leave our original deletion in the FIFO across restart.
+		if (previous) {
+			index.replacePendingFileMutationWithNoop(
+				previous.id,
+				"delete-file",
+			);
+		}
+		if (successor && !recreated && baseline && !baseline.deleted) {
+			index.markLocalFileDeleted(oldPath);
+		}
+		await deps.indexSaveCallback?.();
+		return reconcile;
+	}
+	if (
+		pending.length > (previous ? 1 : 0) ||
+		!source ||
+		source.deleted ||
+		(!previous &&
+			(!wasRenameSourceCausallyLive(
+				baseline,
+				source,
+				context.baseRevision,
+				deps.settings.deviceId,
+			) ||
+				index
+					.getPendingPhysicalActions()
+					.some((action) => action.path === oldPath)))
+	) {
+		return reconcile;
+	}
+	const mutation =
+		previous ??
+		index.enqueueMutation("delete-file", oldPath, {
+			epoch: context.epoch,
+			baseRevision: context.baseRevision,
+			baselineSha256: baseline?.sha256,
+		});
+	context.mutationId = mutation.id;
+	context.mutationSeq = mutation.seq;
+	stageRealtimeDeletion(index, oldPath, mutation);
+	index.stageMutation(mutation);
+	await deps.indexSaveCallback?.();
+	let retryFailure: FailureSummary | undefined;
+	let changed = false;
+	const proof = await syncReconciliation.saveRemoteIndexBestEffort(
+		deps.syncReconciliation,
+		(latest) => {
+			if (!sameIndexValue(latest.files[oldPath], source)) {
+				changed = true;
+				throw new RemoteIndexConcurrentModificationError(
+					"Rename source changed before deletion",
+				);
+			}
+		},
+		(failure) => {
+			retryFailure = failure;
+		},
+	);
+	if (!proof) {
+		if (changed) {
+			index.replacePendingFileMutationWithNoop(
+				mutation.id,
+				"delete-file",
+			);
+			await deps.indexSaveCallback?.();
+			return reconcile;
+		}
+		return {
+			...current(),
+			status: "retry",
+			reason: deps.epochReplacementPending
+				? "epoch-replaced"
+				: "canonical-commit-not-confirmed",
+			retryFailure,
+			requiresFullSync: deps.epochReplacementPending
+				? "epoch-replaced"
+				: undefined,
+		};
+	}
+	index.confirmMutation(mutation.id);
+	const cleanup = await fileOperations.deleteRemoteFile(
+		deps.fileOperations,
+		oldPath,
+	);
+	await deps.indexSaveCallback?.();
+	return cleanup === "deferred"
+		? { ...reconcile, ...current(), reason: "physical-cleanup-pending" }
+		: { ...current(), status: "completed" };
 }
 
 /** Finish an existing canonical move without allocating another FIFO identity. */
@@ -868,13 +948,24 @@ async function commitFileRename(
 	}: FileRenameCommit,
 ): Promise<FileRenameOutcome> {
 	let retryFailure: FailureSummary | undefined;
-	await settleMovePredecessors(
-		deps.fileOperations,
-		oldPath,
-		newPath,
-		false,
-		deps.indexSaveCallback,
-	);
+	if (
+		!(await settleMovePredecessors(
+			deps.fileOperations,
+			oldPath,
+			newPath,
+			false,
+			deps.indexSaveCallback,
+		))
+	) {
+		return {
+			status: "retry",
+			canonicalRevision: null,
+			epoch: context.epoch,
+			remoteStarted: true,
+			requiresFullSync: "reconcile-rename",
+			reason: "move-predecessor-pending",
+		};
+	}
 	const { mutation, physicalMove } = stageFileMove(
 		deps.indexManager,
 		oldPath,
@@ -1054,7 +1145,7 @@ function stageRenameMutation(
 		const noop =
 			pending.type === "noop"
 				? pending
-				: index.replacePendingPutWithNoop(pending.id);
+				: index.replacePendingFileMutationWithNoop(pending.id);
 		if (!noop) {
 			break;
 		}
@@ -1072,6 +1163,33 @@ export async function putRenamedUnsyncedFile(
 	context: WatcherCausalContext,
 	onRetryableFailure?: (failure: FailureSummary) => void,
 ): Promise<boolean> {
+	const target = deps.indexManager.getRemoteIndex().files[newPath];
+	const remotePath = joinPath(deps.settings.remotePath, newPath);
+	const observed = await deps.yandexClient.getLogicalResource(remotePath);
+	const assertAuthority = () =>
+		assertRenameTarget(deps, newPath, context.epoch, target);
+	if (target && !target.deleted && target.sha256 !== snapshot.sha256) {
+		throw new RemoteIndexConcurrentModificationError(
+			"Rename target is occupied",
+		);
+	}
+	const verified =
+		observed &&
+		(await fileOperations.readUploadedSnapshot(
+			deps.fileOperations,
+			newPath,
+			snapshot.sha256,
+			assertAuthority,
+			deps.realtimeGuardValidationToken,
+			observed,
+		));
+	const physical = verified?.resource;
+	const fingerprint = physical?.sha256 ?? physical?.md5;
+	if (observed && !fingerprint) {
+		throw new RemoteIndexConcurrentModificationError(
+			"Rename target is occupied",
+		);
+	}
 	const oldPendingPut = [...deps.indexManager.getPendingMutations()]
 		.reverse()
 		.find(
@@ -1111,16 +1229,43 @@ export async function putRenamedUnsyncedFile(
 	if (deps.indexSaveCallback) {
 		await deps.indexSaveCallback();
 	}
-	await fileOperations.uploadFile(
-		deps.fileOperations,
-		newPath,
-		false,
-		true,
-		snapshot,
-	);
-	const uploaded = deps.indexManager.getRemoteIndex().files[newPath];
-	if (uploaded) {
-		uploaded.mutationSeq = mutation.seq;
+	if (physical) {
+		await assertAuthority();
+		const actual = await deps.yandexClient.getLogicalResource(remotePath);
+		if (!matchesPhysicalContentHash(fingerprint, actual)) {
+			throw new RemoteIndexConcurrentModificationError(
+				"Rename target changed",
+			);
+		}
+		fileOperations.applyUploadedFileMetadata(
+			deps.fileOperations,
+			newPath,
+			{
+				path: newPath,
+				sha256: snapshot.sha256,
+				size: snapshot.content.byteLength,
+				mtime: deps.vaultAdapter.getFileMtime(newPath) || Date.now(),
+				syncedAt: Date.now(),
+				remoteFingerprint: fingerprint,
+				remoteMtime: Date.parse(physical.modified),
+			},
+			mutation,
+		);
+	} else {
+		const metadata = await materializeMovePut(
+			deps.fileOperations,
+			mutation,
+			snapshot,
+			null,
+			assertAuthority,
+			true,
+		);
+		fileOperations.applyUploadedFileMetadata(
+			deps.fileOperations,
+			newPath,
+			metadata,
+			mutation,
+		);
 	}
 	stageRenameMutation(deps.indexManager, mutation, newPath);
 	const commitProof = await syncReconciliation.saveRemoteIndexBestEffort(
@@ -1234,37 +1379,78 @@ export async function prepareRetargetedUploadCleanup(
 	});
 }
 
-/** Classify a missing-target watcher rename from the final in-memory state of a successful full reconciliation without performing remote operations. */
-export function classifyPostFullRenameOutcome(
+/** Check deferred renames and folder deletes against the reconciled state without performing remote operations. */
+export async function classifyPostFullRenameOutcome(
 	deps: Dependencies,
-	event: DurableFileRenameEvent,
-): FileRenameOutcome {
+	event: DurableRenameEvent | DurableFolderDeleteEvent,
+): Promise<FileRenameOutcome> {
 	const canonical = deps.indexManager.getRemoteIndex();
 	const local = deps.indexManager.getLocalIndex();
-	const relatedPaths = new Set([event.path, event.targetPath]);
+	const related = (path: string) =>
+		event.action === "delete-folder" || event.kind === "folder"
+			? (isPathInsideFolder(path, event.path) ||
+					(event.action === "rename" &&
+						isPathInsideFolder(path, event.targetPath))) &&
+				deps.vaultAdapter.shouldSync(path)
+			: path === event.path || path === event.targetPath;
 	const hasPendingWork =
 		deps.indexManager
 			.getPendingMutations()
 			.some(
 				(mutation) =>
-					relatedPaths.has(mutation.path) ||
+					related(mutation.path) ||
 					(mutation.targetPath !== undefined &&
-						relatedPaths.has(mutation.targetPath)),
+						related(mutation.targetPath)),
 			) ||
 		deps.indexManager
 			.getPendingPhysicalActions()
 			.some(
 				(action) =>
-					relatedPaths.has(action.path) ||
+					related(action.path) ||
 					(action.targetPath !== undefined &&
-						relatedPaths.has(action.targetPath)),
+						related(action.targetPath)),
 			) ||
 		Object.values(canonical.moves).some(
 			(move) =>
 				move.pending &&
-				(relatedPaths.has(move.fromPath) ||
-					relatedPaths.has(move.toPath)),
+				(related(move.fromPath) || related(move.toPath)),
 		);
+	if (event.action === "delete-folder" || event.kind === "folder") {
+		const unresolved = (path: string) =>
+			!sameLogicalState(local.files[path], canonical.files[path]) &&
+			related(path);
+		const pending =
+			(event.action === "delete-folder" &&
+				event.mutationSeq !== undefined &&
+				(event.epoch !== canonical.epoch ||
+					(canonical.appliedMutationSeq[deps.settings.deviceId] ??
+						0) < event.mutationSeq)) ||
+			hasPendingWork ||
+			Object.keys(canonical.files).some(unresolved) ||
+			Object.keys(local.files).some(unresolved);
+		return {
+			status: pending ? "retry" : "completed",
+			reason: pending
+				? "folder-children-unresolved"
+				: "folder-reconciled-by-full",
+			canonicalRevision: canonical.revision,
+			epoch: canonical.epoch,
+			remoteStarted: false,
+		};
+	}
+	if (
+		!deps.vaultAdapter.shouldSync(event.targetPath) &&
+		!hasPendingWork &&
+		sameLogicalState(local.files[event.path], canonical.files[event.path])
+	) {
+		return {
+			status: "completed",
+			plan: "already-applied",
+			canonicalRevision: canonical.revision,
+			epoch: canonical.epoch,
+			remoteStarted: false,
+		};
+	}
 	return classifyPostFullRename(event, {
 		canonicalEpoch: canonical.epoch,
 		canonicalRevision: canonical.revision,
@@ -1273,7 +1459,7 @@ export function classifyPostFullRenameOutcome(
 		localTarget: local.files[event.targetPath],
 		targetExists:
 			deps.vaultAdapter.shouldSync(event.targetPath) &&
-			deps.vaultAdapter.fileExists(event.targetPath),
+			(await deps.vaultAdapter.fileExists(event.targetPath)),
 		hasPendingWork,
 	});
 }

@@ -6,7 +6,6 @@ import type {
 	YandexResource,
 } from "../../types";
 import { isRemoteReadTimeout } from "../../api/yandex-client";
-import { computeSha256 } from "../../utils/hash-utils";
 import { joinPath } from "../../utils/path-utils";
 import {
 	getPhysicalResourceFingerprint,
@@ -40,6 +39,7 @@ export async function receiveInitialRemoteState(
 	const configurationVersion =
 		deps.yandexClient.getReadConfigurationVersion();
 	const remotePath = deps.settings.remotePath;
+	const persist = deps.indexSaveCallback;
 	const assertSession = () => {
 		deps.canonicalReadSession?.assertCurrent();
 		if (deps.isPaused) {
@@ -48,7 +48,8 @@ export async function receiveInitialRemoteState(
 		if (
 			deps.yandexClient.getReadConfigurationVersion() !==
 				configurationVersion ||
-			deps.settings.remotePath !== remotePath
+			deps.settings.remotePath !== remotePath ||
+			deps.indexSaveCallback !== persist
 		) {
 			throw new Error("Initial receive configuration changed");
 		}
@@ -63,23 +64,21 @@ export async function receiveInitialRemoteState(
 		// Each queued evaluation owns a new stable root pair and its validators.
 		const check = authorityTail.then(async () => {
 			assertSession();
-			const current = await readCanonical(async (observation) => {
-				const guard = await deps.getSyncGuardResult(
-					false,
-					validationToken,
-					false,
-					observation,
-				);
-				if (guard.blockReason) {
-					throw new Error(guard.blockReason);
-				}
-				captureRoot?.(index.getObservedRootResources(observation));
-			});
-			if (stableSerialize(current) !== signature) {
-				throw new Error(
-					"Canonical changed during initial remote receive; retry required",
-				);
-			}
+			await readCanonical.assertUnchanged(
+				signature,
+				async (observation) => {
+					const guard = await deps.getSyncGuardResult(
+						false,
+						validationToken,
+						false,
+						observation,
+					);
+					if (guard.blockReason) {
+						throw new Error(guard.blockReason);
+					}
+					captureRoot?.(index.getObservedRootResources(observation));
+				},
+			);
 			assertSession();
 		});
 		authorityTail = check;
@@ -109,6 +108,32 @@ export async function receiveInitialRemoteState(
 	);
 	const confirmed = new Map<string, FileMetadata>();
 	const received = new Set<string>();
+	const hasPortableCollision =
+		deps.fileOperations.vaultAdapter.createPortableWriteCheck?.();
+	let saving = Promise.resolve();
+	let pendingSave: Promise<void> | undefined;
+	/** Close admission before dispatch so late results wait for their own durable snapshot. */
+	const saveReceived = (): Promise<void> => {
+		assertSession();
+		if (!pendingSave) {
+			pendingSave = saving.then(async () => {
+				if (concurrency > 1 && live.length > 1) {
+					// A large tree can take several milliseconds to validate per
+					// worker. Allow one bounded window for other ready results.
+					const windowMs = Math.min(32, Math.ceil(live.length / 128));
+					await new Promise<void>((resolve) =>
+						window.setTimeout(resolve, windowMs),
+					);
+				}
+				pendingSave = undefined;
+				assertSession();
+				await persist?.();
+				assertSession();
+			});
+			saving = pendingSave;
+		}
+		return pendingSave;
+	};
 	/** Finish a protected receive without extending its original read deadline. */
 	const receiveFile = async (
 		path: string,
@@ -124,10 +149,7 @@ export async function receiveInitialRemoteState(
 			budget,
 		);
 		assertSession();
-		if (
-			!snapshot ||
-			(await computeSha256(snapshot.content)) !== target.sha256
-		) {
+		if (!snapshot || !target.sha256) {
 			throw new Error(
 				"Physical file does not match canonical content during initial receive",
 			);
@@ -135,18 +157,14 @@ export async function receiveInitialRemoteState(
 		await fileOperations.applyDownloadedContent(
 			deps.fileOperations,
 			path,
-			snapshot.content,
-			{
-				serverMtime: Date.parse(snapshot.resource.modified),
-				remoteFingerprint:
-					getPhysicalResourceFingerprint(snapshot.resource) ??
-					undefined,
-			},
+			snapshot,
+			{ expectedSha256: target.sha256 },
 			expected,
 			() => assertAuthority(),
+			hasPortableCollision,
 		);
 		result.downloaded++;
-		await deps.indexSaveCallback?.();
+		await saveReceived();
 		received.add(path);
 	};
 	if (identical.length > 0) {
@@ -261,7 +279,8 @@ export async function receiveInitialRemoteState(
 		{ stopOnError: isRemoteReadTimeout },
 	);
 	if (outcomes.some((outcome) => outcome.status === "rejected")) {
-		await deps.indexSaveCallback?.();
+		assertSession();
+		await persist?.();
 		return;
 	}
 	// Only exact tombstones apply here; unknown local descendants remain new files.

@@ -837,7 +837,25 @@ test("canonical schema preserves precise metadata and rejects incoherent files a
 		["stable cleanup remains", 6, { phase: "stable" }],
 		["source after target", 6, { sourceRevision: 6 }],
 	] as const;
+	const attempt = {
+		id: crypto.randomUUID(),
+		path: "note.md",
+		sha256: "a".repeat(64),
+		deviceId: "device-current",
+		seq: 2,
+		revision: 4,
+	};
 	const cases = [
+		...[
+			[attempt, attempt],
+			[{ ...attempt, revision: 5 }],
+			[{ ...attempt, path: "../x" }],
+			[{ ...attempt, sha256: "bad" }],
+		].map((uploadIntents) => ({
+			label: "invalid overwrite intent",
+			value: { ...index, uploadIntents },
+			section: "uploadIntents",
+		})),
 		...invalidFiles.map(([label, patch]) => ({
 			label,
 			value: {

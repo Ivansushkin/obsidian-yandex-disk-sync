@@ -4,6 +4,7 @@ import type { FailureSummary } from "../../errors";
 export interface WatcherCausalContext {
 	epoch: string | null;
 	baseRevision: number | null;
+	/** Durable identity of a prepared put or a delete handed to full reconciliation. */
 	mutationId?: string;
 	mutationSeq?: number;
 }
@@ -13,9 +14,6 @@ export interface RealtimeFileEvent extends WatcherCausalContext {
 	path: string;
 	action: "upload" | "delete";
 	createdAt: number;
-	/** Durable identity of the put allocated before a remote upload starts. */
-	mutationId?: string;
-	mutationSeq?: number;
 	/** Plaintext snapshot identity used to recover an accepted put after crash. */
 	snapshotSha256?: string;
 	/** Rename that causally consumes this upload, when one arrived in flight. */
@@ -51,7 +49,13 @@ export interface RealtimeBatchResult {
 	superseded: string[];
 	retry: string[];
 	uploadReceipts: UploadCausalReceipt[];
-	requiresFullSync?: "epoch-replaced";
+	/** Exact deletes with persisted mutations that must follow an older queued put. */
+	deferredDeleteIds?: string[];
+	requiresFullSync?:
+		| "epoch-replaced"
+		| "reconcile-rename"
+		| "reconcile-upload"
+		| "reconcile-delete";
 	/** Runtime cause for retained work; never persisted with watcher events. */
 	retryFailure?: FailureSummary;
 }
@@ -70,7 +74,7 @@ export interface FileRenameOutcome {
 	reason?: string;
 	/** True once an API read or write may have observed or changed remote state. */
 	remoteStarted: boolean;
-	requiresFullSync?: "epoch-replaced";
+	requiresFullSync?: RealtimeBatchResult["requiresFullSync"];
 	retryFailure?: FailureSummary;
 }
 
@@ -121,6 +125,7 @@ export type RenameBatchResult = Array<
 
 export interface FolderMutationOutcome {
 	status: "completed" | "superseded" | "retry";
+	requiresFullSync?: "reconcile-rename" | "reconcile-delete";
 	canonicalRevision: number | null;
 	epoch: string | null;
 	mutationId?: string;

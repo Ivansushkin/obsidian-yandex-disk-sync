@@ -1,15 +1,21 @@
 import { cleanupEncryptionReplacement } from "./replacement-cleanup";
-import { isPreservedRawPath, isReplacementPath } from "./replacement";
+import {
+	isPreservedRawPath,
+	isReplacementPath,
+	isHiddenUserFile,
+	mayExcludeHiddenFiles,
+} from "./replacement";
 import { planRecursiveDeletes } from "../sync/files/deletion-cover";
 import { t } from "../i18n/index";
 import { RemoteIndexConcurrentModificationError } from "../sync/canonical/errors";
 import type {
 	EncryptionManifest,
+	EncryptionReplacementScope,
 	EncryptionModeDescriptor,
 	EncryptionTransitionPhase,
 	IndexMaintenance,
 } from "../types";
-import { computeSha256 } from "../utils/hash-utils";
+import { getVerifiedRawSha256 } from "../api/yandex-client";
 import { logger, shortenDiagnosticValue } from "../utils/logger";
 import {
 	joinPath,
@@ -150,29 +156,18 @@ export class EncryptionMaintenance {
 				preserved.add(await codec.encryptFilename(name));
 			}
 		}
-		for (const path of scope ? sourceRawPaths : []) {
-			if (isPreservedRawPath(path, [...preserved])) {
-				continue;
-			}
-			if (
-				!shouldInspectRawSyncPath(
-					path,
-					scope!.syncPatterns,
-					scope!.excludePatterns,
-					scope!.syncDotObsidian,
-					scope!.configDir,
-					source.enabled,
-				)
-			) {
-				preserved.add(path);
-				continue;
-			}
-			const logical = await this.context.client.decodePhysicalUserPath(
-				path,
-				this.context.getService(),
-			);
-			if (!isReplacementPath(logical, scope!)) {
-				preserved.add(path);
+		if (scope) {
+			for (const path of sourceRawPaths) {
+				if (
+					!isPreservedRawPath(path, [...preserved]) &&
+					(await this.retainSourceFile(
+						path,
+						scope,
+						this.cleanupSourceCodec,
+					))
+				) {
+					preserved.add(path);
+				}
 			}
 		}
 		const transition: LocalEncryptionTransition = {
@@ -254,8 +249,7 @@ export class EncryptionMaintenance {
 	): Promise<void> {
 		const canonical = await this.context.index.readCanonicalIndex();
 		if (
-			(!transition.replacement &&
-				canonical.revision !== transition.sourceCanonicalRevision) ||
+			canonical.revision !== transition.sourceCanonicalRevision ||
 			canonical.epoch !== this.context.index.getRemoteIndex().epoch ||
 			canonical.maintenance
 		) {
@@ -264,9 +258,6 @@ export class EncryptionMaintenance {
 			);
 		}
 		await this.assertTransitionSourceUnchanged(transition);
-		if (transition.replacement) {
-			transition.sourceCanonicalRevision = canonical.revision;
-		}
 		const proof = transition.backupProof;
 		if (proof !== null) {
 			if (
@@ -282,7 +273,10 @@ export class EncryptionMaintenance {
 			const backup = await this.context.client.downloadStableRawFile(
 				proof.path,
 			);
-			if (!backup || (await computeSha256(backup.raw)) !== proof.sha256) {
+			if (
+				!backup ||
+				(await getVerifiedRawSha256(backup)) !== proof.sha256
+			) {
 				throw new Error(
 					"Selected encryption backup is missing or changed",
 				);
@@ -296,12 +290,79 @@ export class EncryptionMaintenance {
 		);
 	}
 
+	/** Classify a raw source path without making an excluded hidden file unreadable. */
+	private async retainSourceFile(
+		path: string,
+		scope: EncryptionReplacementScope,
+		codec: EncryptionCodec | null,
+	): Promise<boolean> {
+		if (
+			!shouldInspectRawSyncPath(
+				path,
+				scope.syncPatterns,
+				scope.excludePatterns,
+				scope.syncDotObsidian,
+				scope.configDir,
+				!!codec,
+				scope.hiddenPatternMode === "explicit",
+			)
+		) {
+			return true;
+		}
+		const logical = await this.context.client.decodePhysicalUserPath(
+			path,
+			codec,
+		);
+		if (isReplacementPath(logical, scope)) {
+			return false;
+		}
+		if (codec && isHiddenUserFile(logical, scope)) {
+			throw new Error(t("notice.hidden_encryption_excluded"));
+		}
+		return true;
+	}
+
+	/** Check newly arrived source names while rollback to the old key is still possible. */
+	private async checkLateEncryptedFiles(
+		transition: LocalEncryptionTransition,
+	): Promise<void> {
+		const replacement = transition.replacement;
+		if (!replacement || !transition.source.enabled) {
+			return;
+		}
+		const { scope, preservedRawPaths } = replacement;
+		if (!mayExcludeHiddenFiles(scope)) {
+			return;
+		}
+		const source = this.cleanupSourceCodec;
+		if (!source) {
+			throw new Error("Cannot verify late encrypted source files");
+		}
+		const known = new Set([
+			...transition.sourceRawPaths,
+			...Object.values(transition.targetRawByLogicalPath),
+		]);
+		for (const {
+			path,
+		} of await this.context.index.getRemoteRawFileSnapshots()) {
+			if (
+				!known.has(path) &&
+				!isPreservedRawPath(path, preservedRawPaths)
+			) {
+				await this.retainSourceFile(path, scope, source);
+			}
+		}
+	}
+
 	async stageCanonicalMaintenance(
 		transition: LocalEncryptionTransition,
 		phase: EncryptionTransitionPhase,
 		cleanup: IndexMaintenance["cleanup"] = [],
 		targetCandidate?: EncryptionCodec | null,
 	): Promise<void> {
+		if (phase === "index-committed") {
+			await this.checkLateEncryptedFiles(transition);
+		}
 		const existing = this.context.index.getMaintenance();
 		const maintenance: IndexMaintenance = {
 			id: transition.id,
@@ -455,16 +516,15 @@ export class EncryptionMaintenance {
 			transition.sourceRawPaths,
 		);
 		if (transition.replacement) {
-			const targetPaths = new Set(
-				Object.values(transition.targetRawByLogicalPath),
-			);
+			const targets = Object.values(transition.targetRawByLogicalPath);
+			const targetPaths = new Set(targets);
 			transition.replacement.preservedRawPaths =
 				transition.replacement.preservedRawPaths.filter(
 					(path) => !targetPaths.has(path),
 				);
 			if (
 				transition.replacement.preservedRawPaths.some((path) =>
-					[...targetPaths].some(
+					targets.some(
 						(target) =>
 							target.startsWith(`${path}/`) ||
 							path.startsWith(`${target}/`),
@@ -477,7 +537,7 @@ export class EncryptionMaintenance {
 			}
 			const preserved = new Set([
 				...transition.replacement.preservedRawPaths,
-				...Object.values(transition.targetRawByLogicalPath),
+				...targets,
 			]);
 			const removable = new Set(
 				transition.sourceRawPaths.filter(
@@ -488,6 +548,7 @@ export class EncryptionMaintenance {
 						),
 				),
 			);
+			const { scope } = transition.replacement;
 			transition.replacement.deletions = planRecursiveDeletes(
 				transition.sourceRawPaths.map((path) => ({
 					path,
@@ -495,6 +556,12 @@ export class EncryptionMaintenance {
 				})),
 				removable,
 				preserved,
+				// A raw source parent can contain excluded hidden children. Leave it for verified cleanup.
+				() =>
+					scope.syncDotObsidian &&
+					scope.excludePatterns.length === 0 &&
+					(!scope.syncPatterns.length ||
+						scope.syncPatterns.includes("**")),
 			);
 		}
 		await this.context.persist();

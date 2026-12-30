@@ -1,3 +1,4 @@
+import { isUploadPending } from "../../errors";
 import {
 	getStableContentFingerprint,
 	matchesStableContentFingerprint,
@@ -60,6 +61,10 @@ const INDEX_LOCK_STALE_MS = 2 * 60 * 1000;
 export const INDEX_LOCK_RETRY_MS = 750;
 export const INDEX_LOCK_ATTEMPTS =
 	Math.ceil(INDEX_LOCK_STALE_MS / INDEX_LOCK_RETRY_MS) + 10;
+
+function isIndexLockFile(resource: YandexResource): boolean {
+	return resource.type === "file" && isRootIndexLockPath(resource.name);
+}
 
 export interface StableRootListing {
 	resources: YandexResource[];
@@ -358,7 +363,7 @@ export class CanonicalRecovery {
 					const service =
 						resource.name === REMOTE_INDEX_FILENAME ||
 						resource.name === ".obsidian-encrypt.json" ||
-						isRootIndexLockPath(resource.name);
+						isIndexLockFile(resource);
 					if (
 						service &&
 						(resource.type !== "file" ||
@@ -391,10 +396,7 @@ export class CanonicalRecovery {
 	}
 
 	selectIndexLocks(resources: YandexResource[]): YandexResource[] {
-		return resources.filter(
-			(resource) =>
-				resource.type === "file" && isRootIndexLockPath(resource.name),
-		);
+		return resources.filter(isIndexLockFile);
 	}
 
 	/** Use service content identity, never resource_id, to pin the observed locks. */
@@ -595,7 +597,7 @@ export class CanonicalRecovery {
 			const services = resources.filter(
 				(item) =>
 					item.name === REMOTE_INDEX_FILENAME ||
-					isRootIndexLockPath(item.name),
+					isIndexLockFile(item),
 			);
 			const current = services[0];
 			return services.length === 1 &&
@@ -1066,14 +1068,15 @@ export class CanonicalRecovery {
 						)) !== null,
 					readRaw: async (path) =>
 						await this.deps.client.downloadFile(path, true),
-					writeRaw: async (path, raw) =>
+					writeRaw: async (path, raw) => {
 						await this.deps.client.uploadFile(
 							path,
 							raw,
 							true,
 							true,
 							true,
-						),
+						);
+					},
 					moveExclusive: async (fromPath, toPath) =>
 						await this.deps.client.moveResourceExclusive(
 							fromPath,
@@ -1106,6 +1109,9 @@ export class CanonicalRecovery {
 			});
 			return outcome;
 		} catch (rollbackError) {
+			if (isUploadPending(rollbackError)) {
+				throw rollbackError;
+			}
 			logger.error("Canonical index rollback is ambiguous", {
 				...context,
 				outcome: "ambiguous",

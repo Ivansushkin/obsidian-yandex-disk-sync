@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
-import { MemoryDisk, bytes, codecFor, device } from "./helpers/sync-flow";
+import {
+	UploadRefused,
+	MemoryDisk,
+	bytes,
+	codecFor,
+	device,
+} from "./helpers/sync-flow";
 
 for (const encrypted of [false, true]) {
 	const mode = encrypted ? "encrypted" : "plaintext";
@@ -43,7 +49,9 @@ for (const encrypted of [false, true]) {
 				) {
 					interrupted = true;
 					a.vault.put("late.md", bytes("late event"));
-					throw new Error("synthetic interrupted metadata commit");
+					throw new UploadRefused(
+						"synthetic interrupted metadata commit",
+					);
 				}
 			};
 			const failed = await a.engine.fullSync();

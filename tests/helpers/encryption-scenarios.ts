@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import type { SyncIndex } from "../../src/types";
 import { encryptionFlow } from "./encryption-flow";
-import { bytes, type device, type MemoryDisk } from "./sync-flow";
+import {
+	UploadRefused,
+	bytes,
+	type device,
+	type MemoryDisk,
+} from "./sync-flow";
 
 export type TransitionKind = "enable" | "disable" | "rotate";
 type Device = ReturnType<typeof device>;
@@ -95,7 +100,7 @@ export async function interruptTransition(
 		) {
 			writes++;
 			if (writes > 1) {
-				throw new Error("synthetic second-target failure");
+				throw new UploadRefused("synthetic second-target failure");
 			}
 		}
 		if (method === "DELETE" && !path.includes(".obsidian-")) {

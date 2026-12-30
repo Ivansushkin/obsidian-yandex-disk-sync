@@ -1,3 +1,4 @@
+import { t } from "../i18n";
 import { App, Modal, Setting } from "obsidian";
 
 /** Resolve one explicit decision, treating dismissal as its safe fallback. */
@@ -48,4 +49,50 @@ export class DecisionModal<T extends string | null> extends Modal {
 			this.resolve(value);
 		}
 	}
+}
+
+/** Expanding the old configuration-only selection requires explicit consent. */
+export function confirmHiddenSync(
+	app: App,
+	migration: boolean,
+	applyPatterns = false,
+): Promise<boolean> {
+	return new Promise((resolve) =>
+		new DecisionModal(
+			app,
+			t("settings.sync_hidden"),
+			(migration ? t("settings.hidden_migration") + " " : "") +
+				(applyPatterns ? t("settings.hidden_apply_before") + " " : "") +
+				t("settings.hidden_warning", {
+					configDir: app.vault.configDir,
+				}),
+			[
+				{ label: t("settings.hidden_decline"), value: "off" },
+				{ label: t("settings.hidden_enable"), value: "on", cta: true },
+			],
+			"off",
+			(value) => resolve(value === "on"),
+		).open(),
+	);
+}
+
+/** Existing patterns can select more files under the new rules, even with the switch off. */
+export function confirmHiddenPatterns(app: App): Promise<boolean> {
+	return new Promise((resolve) =>
+		new DecisionModal(
+			app,
+			t("settings.hidden_pattern_title"),
+			t("settings.hidden_pattern_warning"),
+			[
+				{ label: t("settings.hidden_pattern_keep"), value: "keep" },
+				{
+					label: t("settings.hidden_pattern_apply"),
+					value: "apply",
+					cta: true,
+				},
+			],
+			"keep",
+			(value) => resolve(value === "apply"),
+		).open(),
+	);
 }

@@ -1,5 +1,91 @@
 # Changelog
 
+## 2.6.0
+
+Changes since `2.5.0`. Requires Obsidian `1.13.1` or later.
+
+### Upgrade
+
+- **Update all devices before syncing with 2.6.0.** Older versions cannot
+  read the remote index while it lists unconfirmed overwrites.
+- **Sync other hidden files and folders** replaces **Sync config folder** and is
+  off by default. **If you previously
+  synced settings, confirm the new option on each device to resume syncing
+  them.** Turning it off leaves existing copies on both sides. Explicit
+  includes can select hidden folders even when off. Exclusions always win.
+- Review your exclusions first. The option includes files and folders whose
+  names start with a dot at any depth, such as `.prefs` and `Notes/.private/`.
+  Add `.git/**` to keep Git history local. This plugin's own files stay excluded.
+
+### Everyday sync and backups
+
+- The first manual sync can resume after an earlier write finishes. Reloading
+  the plugin waits for pending saves and keeps your selected Disk folder.
+- Losing the response to a new ZIP upload stops the requested replacement.
+  It no longer blocks ordinary sync indefinitely.
+- Editing include and exclude patterns no longer starts a sync on every
+  keystroke. Both lists apply together when you leave the plugin settings
+  or start a manual sync there.
+- Full sync and manual ZIP backups now find selected files even when Obsidian
+  hides them from its file tree. If Obsidian reports no change, the next
+  scheduled or manual full sync picks it up.
+- When you reopen a vault after an interrupted sync, the plugin skips files
+  that already match Disk without asking you to resolve them again. Existing
+  hidden folders no longer cause repeated “Folder already exists” errors.
+- If a local folder cannot be read, ordinary sync reports its path and
+  continues with unrelated files. It also identifies a folder blocking an
+  incoming file with the same name.
+
+### Conflicts, moves and deletions
+
+- Restoring a note on another device now survives delayed deletion events,
+  moves into excluded folders and another device accepting a Force replacement.
+- Force stops before clearing the destination if a selected source disappears.
+- Changing encryption modes keeps competing files and local edits intact
+  when the transition stops before publication.
+- Sync checks the downloaded index even when Disk supplies only an MD5 checksum.
+  The conflict count now includes copies saved during the follow-up scan.
+- Automatic sync checks for changes made directly on Disk before replacing
+  an edited file. Renaming a new note to an occupied path keeps both versions.
+- Force checks the files it is about to remove against the chosen archive.
+  It checks each original file separately and skips nonempty folders, even
+  when Obsidian did not report a new or changed file.
+
+- If two devices edit a hidden file, sync keeps both versions. The conflict
+  copy stays hidden and a retry reuses a matching copy. If your include list
+  blocks the copy, you can expand it without losing queued edits.
+- Re-enabling hidden files after upgrading no longer creates conflicts for
+  unchanged copies or brings back folders deleted on another device.
+- When you rename a folder that contains excluded files, sync moves only
+  the selected notes on Disk. An unfinished move between excluded folders
+  no longer blocks visible files.
+- Retrying a folder deletion now preserves excluded files and notes edited
+  on another device during the interruption.
+
+### Interrupted uploads and recovery
+
+- If the connection drops during a file upload, the next full sync compares
+  both versions before sending any changes. If Disk explicitly accepted the
+  upload for processing, sync waits for the uploaded content to appear.
+- After Disk rejects an overwrite, restarting and retrying no longer turns a
+  later restore of that version into a false conflict. Sync also preserves
+  evidence of delayed writes from other devices when grouping repeated attempts.
+- Use **Check again** in the filter settings to check pending uploads.
+  When available, **Get new files** downloads new files from Disk while
+  leaving existing files and pending uploads alone.
+- When an earlier upload arrives after a newer version was published,
+  a device with the newer file restores it on the next full sync. The
+  older contents are kept in a regular conflict file if they differ.
+  Devices without the newer contents wait for that file to be repaired.
+- Settings now show how much work remains after an interrupted Force sync.
+  If the selection changed, you can restore the original filters. If another
+  device completed a newer replacement, you can verify it and dismiss the old
+  task. Resuming cleanup preserves files added during the interruption.
+- Changing the encryption password or turning encryption off now stops if
+  excluded hidden files would become unreadable. Include those files first.
+  If a file arrives under the previous key after the change, cleanup pauses
+  when it detects the file. Keep the original device available for recovery.
+
 ## 2.5.0
 
 Changes since `2.4.0`. Requires Obsidian `1.13.1` or later.
@@ -262,7 +348,7 @@ Changes since stable `1.1.0`.
 - Automatic local migration supports only plaintext stable 1.0.0/1.1.0 data
   and is irreversible. An existing stable remote index (`version: 1` or
   `version: 2`) requires explicitly confirmed Force synchronization with an
-  optional archive. See the [upgrade guide](README.md#upgrading-from-110-to-200).
+  optional archive. See the [upgrade guide](https://github.com/Ivansushkin/obsidian-yandex-disk-sync/blob/2.0.0/README.md#upgrading-to-200-beta3).
 - Historical encrypted formats and unsupported or incomplete local state are
   rejected. Unsupported remote metadata blocks ordinary sync; Force local can
   rebuild destination metadata from a readable local source. Encrypted

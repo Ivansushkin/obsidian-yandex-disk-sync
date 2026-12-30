@@ -1,4 +1,5 @@
 import { normalizeLanguagePreference, t } from "./i18n/index";
+import { isExplicitHiddenPattern } from "./utils/path-utils";
 import { withFailureContext } from "./errors";
 import type { SyncResult } from "./types";
 import type { SyncEngine } from "./sync/engine";
@@ -11,6 +12,8 @@ import {
 	type AuthorizationAttempt,
 } from "./auth/yandex-authorization";
 import { sameRemoteStorageScope } from "./sync/local/storage-scope";
+import { canResumeSelection, freezeSelection } from "./crypto/replacement";
+import type { EncryptionReplacementScope } from "./types";
 
 interface AuthenticationWorkflowPorts {
 	getSettings(): YandexDiskSyncSettings;
@@ -158,7 +161,9 @@ const USER_SETTING_KEYS = [
 	"remotePath",
 	"syncPatterns",
 	"excludePatterns",
-	"syncDotObsidian",
+	"syncHiddenFiles",
+	"hiddenSyncPromptPending",
+	"hiddenPatternMode",
 	"enableRealtimeSync",
 	"syncInterval",
 	"debounceDelay",
@@ -170,6 +175,8 @@ const USER_SETTING_KEYS = [
 export type UserSettingsPatch = Partial<
 	Pick<YandexDiskSyncSettings, (typeof USER_SETTING_KEYS)[number]>
 >;
+
+export type SettingsSyncMode = "automatic" | "before-manual-sync";
 
 /** Validate a user draft without publishing it to running components. */
 export function prepareSettingsPatch(
@@ -215,6 +222,13 @@ export function prepareSettingsPatch(
 	) {
 		throw new Error("Invalid language preference");
 	}
+	if (
+		patch.hiddenPatternMode !== undefined &&
+		patch.hiddenPatternMode !== "explicit" &&
+		patch.hiddenPatternMode !== "legacy"
+	) {
+		throw new Error("Invalid hidden pattern mode");
+	}
 	const changed = USER_SETTING_KEYS.filter(
 		(key) =>
 			key in patch &&
@@ -224,8 +238,15 @@ export function prepareSettingsPatch(
 		"remotePath",
 		"syncPatterns",
 		"excludePatterns",
-		"syncDotObsidian",
+		"syncHiddenFiles",
 	];
+	// Declining the migration only records a decision. Both pending and legacy use the old rules.
+	if (
+		(current.hiddenPatternMode === "explicit") !==
+		((patch.hiddenPatternMode ?? current.hiddenPatternMode) === "explicit")
+	) {
+		scopeKeys.push("hiddenPatternMode");
+	}
 	const changesConnection =
 		changed.some(
 			(key) => key === "remotePath" || key === "yandexTokenSecret",
@@ -277,15 +298,39 @@ export function prepareSettingsPatch(
 	};
 }
 
+/** A receiving device must still be able to resume the same operation after restart. */
+export function blocksReplacementSelection(
+	draft: ReturnType<typeof prepareSettingsPatch>,
+	selection: EncryptionReplacementScope | undefined,
+	configDir: string,
+): boolean {
+	if (!selection || !draft.changesTransitionScope) {
+		return false;
+	}
+	return (
+		draft.changesDestination ||
+		!canResumeSelection(
+			selection,
+			freezeSelection(draft.settings, configDir),
+		)
+	);
+}
+
 export type SettingsUpdateStage = "watcher-persistence" | "persisting";
 
 interface SettingsWorkflowPorts {
+	configDir: string;
 	getSettings(): YandexDiskSyncSettings;
 	persistenceFailed(): boolean;
 	persistenceRecoveryGeneration?(): number | undefined;
 	isConfigurationBusy(): boolean;
 	hasTransition(): boolean;
-	hasDurableConfigurationWork(): boolean;
+	getForceRecoveryId?(): string | undefined;
+	getReplacementSelection?(): EncryptionReplacementScope | undefined;
+	hasDurableConfigurationWork(
+		allowPendingForce?: boolean,
+		allowWatcherUploads?: boolean,
+	): boolean;
 	isUnloaded(): boolean;
 	isLayoutReady(): boolean;
 	setUpdating(updating: boolean): void;
@@ -305,8 +350,10 @@ interface SettingsWorkflowPorts {
 export async function applyUserSettingsPatch(
 	deps: SettingsWorkflowPorts,
 	patch: UserSettingsPatch,
+	mode: SettingsSyncMode = "automatic",
 ): Promise<void> {
-	const draft = prepareSettingsPatch(deps.getSettings(), patch);
+	const current = deps.getSettings();
+	const draft = prepareSettingsPatch(current, patch);
 	patch = {
 		...patch,
 		...(patch.syncPatterns
@@ -322,19 +369,54 @@ export async function applyUserSettingsPatch(
 	if (!draft.hasChanges && !recoveringPersistence) {
 		return;
 	}
+	const recoveryId = deps.getForceRecoveryId?.();
+	// Legacy hidden-file opt-in and conflict-copy expansion cannot bypass Force queues.
+	const samePatternMode =
+		current.hiddenPatternMode === draft.settings.hiddenPatternMode;
+	const onlyExpandsSelection =
+		samePatternMode &&
+		recoveryId === undefined &&
+		patch.syncHiddenFiles === true &&
+		!draft.changesConnection &&
+		!("syncPatterns" in patch) &&
+		!("excludePatterns" in patch);
+	const allowWatcherUploads =
+		samePatternMode &&
+		recoveryId === undefined &&
+		!draft.changesConnection &&
+		current.syncHiddenFiles === draft.settings.syncHiddenFiles &&
+		JSON.stringify(current.excludePatterns) ===
+			JSON.stringify(draft.settings.excludePatterns) &&
+		widensIncludes(current, draft.settings.syncPatterns, deps.configDir);
+	const needsEmptyQueue =
+		draft.changesDestination ||
+		(draft.changesFileScope && !onlyExpandsSelection);
+	const allowPendingForce =
+		samePatternMode &&
+		patch.syncHiddenFiles === false &&
+		!draft.changesConnection &&
+		!("syncPatterns" in patch) &&
+		!("excludePatterns" in patch);
 	let requiresIdle = draft.requiresIdle || recoveringPersistence;
 	let stopsAutomation =
 		draft.changesConnection ||
 		draft.changesFileScope ||
 		recoveringPersistence;
-	if (
-		requiresIdle &&
-		(deps.isConfigurationBusy() ||
-			(deps.hasTransition() && draft.changesTransitionScope))
-	) {
-		throw new Error(t("notice.configuration_busy"));
-	}
-	if (draft.changesDestination && deps.hasDurableConfigurationWork()) {
+	const scopeBlocked = () =>
+		blocksReplacementSelection(
+			draft,
+			deps.getReplacementSelection?.(),
+			deps.configDir,
+		) ||
+		(draft.changesTransitionScope &&
+			(deps.hasTransition() ||
+				deps.getForceRecoveryId?.() !== recoveryId)) ||
+		(needsEmptyQueue &&
+			deps.hasDurableConfigurationWork(
+				allowPendingForce,
+				allowWatcherUploads,
+			));
+	if (requiresIdle && (deps.isConfigurationBusy() || scopeBlocked())) {
 		throw new Error(t("notice.configuration_busy"));
 	}
 	if (requiresIdle) {
@@ -350,10 +432,7 @@ export async function applyUserSettingsPatch(
 			await deps.watcher?.waitForPendingPersistence(
 				recoveringPersistence,
 			);
-			if (
-				deps.engine?.hasPendingWork() ||
-				(draft.changesDestination && deps.hasDurableConfigurationWork())
-			) {
+			if (deps.engine?.hasPendingWork() || scopeBlocked()) {
 				throw new Error(t("notice.configuration_busy"));
 			}
 		}
@@ -392,6 +471,7 @@ export async function applyUserSettingsPatch(
 			deps.engine?.setExternalBlock("persistence", null);
 		}
 		reconcile =
+			mode === "automatic" &&
 			stopsAutomation &&
 			!deps.getSettings().manualSyncRequired &&
 			!deps.isUnloaded() &&
@@ -425,4 +505,30 @@ export async function applyUserSettingsPatch(
 	if (reconcile) {
 		await deps.reconcile();
 	}
+}
+
+/** Clearing a restricted list can drop the only grant for a hidden path. */
+function widensIncludes(
+	current: YandexDiskSyncSettings,
+	after: readonly string[],
+	configDir: string,
+): boolean {
+	const before = current.syncPatterns;
+	if (!before.length) {
+		return false;
+	}
+	if (!after.length) {
+		return (
+			current.syncHiddenFiles ||
+			current.hiddenPatternMode !== "explicit" ||
+			!before.some((pattern) =>
+				isExplicitHiddenPattern(pattern, configDir),
+			)
+		);
+	}
+	const next = new Set(after);
+	return (
+		before.every((pattern) => next.has(pattern)) &&
+		after.some((pattern) => !before.includes(pattern))
+	);
 }

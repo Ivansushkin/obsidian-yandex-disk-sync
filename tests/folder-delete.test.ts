@@ -140,6 +140,7 @@ function createHarness() {
 	const engine = new SyncEngine(
 		yandexClient as unknown as YandexDiskClient,
 		{
+			shouldSync: () => true,
 			fileExists: () => false,
 			getFileMtime: () => 1,
 		} as unknown as VaultAdapter,

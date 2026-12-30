@@ -1,3 +1,4 @@
+import { isUploadPending } from "../../errors";
 import { EncryptionReplacementRevokedError } from "../../crypto/replacement";
 import { findErrorCause } from "../../utils/error-utils";
 import { VaultAdapter } from "../../api/vault-adapter";
@@ -42,19 +43,14 @@ export async function uploadPhysicalRewriteTarget(
 	remotePath: string,
 	content: ArrayBuffer,
 	verify: () => Promise<PhysicalRewriteUploadProof>,
-	overwrite = false,
+	abandonTarget?: () => Promise<void>,
 ): Promise<PhysicalRewriteUploadProof> {
 	try {
-		if (overwrite) {
-			await deps.yandexClient.uploadFile(remotePath, content, true);
-		} else {
-			await deps.yandexClient.uploadFileExclusive(
-				remotePath,
-				content,
-				true,
-			);
-		}
+		await deps.yandexClient.uploadFileExclusive(remotePath, content, true);
 	} catch (error) {
+		if (isUploadPending(error)) {
+			throw error;
+		}
 		if (
 			findErrorCause(
 				error,
@@ -62,6 +58,18 @@ export async function uploadPhysicalRewriteTarget(
 					candidate instanceof EncryptionReplacementRevokedError,
 			)
 		) {
+			throw error;
+		}
+		// A conflict can follow an earlier lost response. Even identical bytes
+		// cannot establish who created this path or authorize rollback deletion.
+		if (
+			findErrorCause(
+				error,
+				(cause) =>
+					cause instanceof YandexApiError && cause.status === 409,
+			)
+		) {
+			await abandonTarget?.();
 			throw error;
 		}
 		logger.warn("Encryption target upload response was not conclusive", {
@@ -113,7 +121,7 @@ export async function rewriteRemoteFiles(
 		} catch (error) {
 			if (
 				!options.authoritativeEncryption ||
-				deps.vaultAdapter.fileExists(path)
+				(await deps.vaultAdapter.fileExists(path))
 			) {
 				throw error;
 			}
@@ -140,7 +148,7 @@ export async function rewriteRemoteFiles(
 			content,
 			async () =>
 				await options.verifyPhysicalRewriteUpload!(path, sha256),
-			options.authoritativeEncryption,
+			async () => await options.capturePhysicalRewriteReference?.(path),
 		);
 		const rewritten: FileMetadata = {
 			...logicalMetadata,
@@ -150,9 +158,11 @@ export async function rewriteRemoteFiles(
 			remoteFingerprint: stamp.remoteFingerprint,
 		};
 		setRecordValue(canonical.files, path, rewritten);
-		deps.indexManager.updateLocalFile(path, {
-			...rewritten,
-		});
+		// A replacement adopts the complete baseline only after verified cleanup.
+		// Marking a local edit as synced here could lose it after rollback.
+		if (!options.authoritativeEncryption) {
+			deps.indexManager.updateLocalFile(path, { ...rewritten });
+		}
 		return true;
 	});
 	deps.setSyncPhase("applying", t("status.op.reencoding_files"));

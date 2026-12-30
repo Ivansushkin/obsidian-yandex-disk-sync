@@ -4,12 +4,18 @@ import type { UserSettingsPatch } from "../src/settings-workflow";
 import type { PluginData } from "../src/plugin-persistence";
 import test, { type TestContext } from "node:test";
 import { persistenceHarness } from "./helpers/lifecycle-fixtures";
-import { MemoryDisk, bytes, device } from "./helpers/sync-flow";
+import { UploadRefused, MemoryDisk, bytes, device } from "./helpers/sync-flow";
 import { deferred } from "./helpers/deferred";
 import { afterTest } from "./helpers/test-context";
 import { encryptionFlow, startupFlow } from "./helpers/encryption-flow";
 import { transition } from "./helpers/encryption-scenarios";
 
+import {
+	prepareForceReplacement,
+	confirmForceReplacementPlan,
+} from "../src/sync/workflows/force-replacement";
+import { UploadJournal } from "../src/sync/local/pending-uploads";
+import { computeSha256 } from "../src/utils/hash-utils";
 import { settingsHost } from "./helpers/settings-host";
 
 test("host disposal prevents a late full from restarting automation", async (t) => {
@@ -275,11 +281,8 @@ test("connection settings wait across restart for manual plaintext or encrypted 
 				"password",
 			);
 		}
-		const { plugin, a, flow, update, scheduler } = await settingsHost(
-			t,
-			false,
-			disk,
-		);
+		const { plugin, a, flow, update, scheduler, dispose } =
+			await settingsHost(t, false, disk);
 		flow.context.getSettings = () => plugin.settings;
 		flow.context.persist = () => plugin.saveSettings();
 		flow.context.ui.setBlock = (reason, notice) =>
@@ -401,12 +404,15 @@ test("connection settings wait across restart for manual plaintext or encrypted 
 				"offline.md": "offline addition",
 			});
 			if (outcome === "plaintext" || outcome === "connect") {
+				const snapshot = await a.saved();
+				// Only the restarted device should observe the next edit to this Vault.
+				await dispose();
 				const restarted = device(
 					disk,
 					"settings-device",
 					null,
 					a.vault,
-					await a.saved(),
+					snapshot,
 				);
 				afterTest(t, () => restarted.stop());
 				Object.assign(restarted.settings, plugin.settings);
@@ -550,6 +556,118 @@ test("language preference is durable without activating a pending connection or 
 	assert.equal(persistence.current!.settings.language, "kk");
 });
 
+test("saving filters before manual sync leaves remote work to the manual run", async (t) => {
+	const { plugin, a, disk, update, persistence } = await settingsHost(t);
+	a.vault.put("new.md", bytes("included"), false);
+	a.vault.put("private.md", bytes("excluded"), false);
+	const remote = structuredClone(disk.files);
+	await update(
+		{ syncPatterns: ["*.md"], excludePatterns: ["private.md"] },
+		"before-manual-sync",
+	);
+	assert.deepEqual(persistence.current?.settings.excludePatterns, [
+		"private.md",
+	]);
+	assert.deepEqual(disk.files, remote);
+	assert.equal((await plugin.runFullSync())?.success, true);
+	assert.deepEqual(disk.files.get("vault/new.md"), bytes("included"));
+	assert.equal(disk.files.has("vault/private.md"), false);
+});
+
+test("hidden rules wait for a local decision and remain inactive across a declined migration", async (t) => {
+	const { persistence } = await settingsHost(t);
+	const saved = structuredClone(persistence.current!);
+	const { hiddenPatternMode, ...previous } = saved.settings;
+	assert.equal(hiddenPatternMode, "explicit");
+	const profile = {
+		...saved,
+		settings: {
+			...previous,
+			syncPatterns: ["**", ".prefs"],
+			syncHiddenFiles: false,
+		},
+	};
+	const { plugin, persistence: migrated } = persistenceHarness(profile);
+	await plugin.loadSettings();
+	assert.equal(migrated.current!.settings.hiddenPatternMode, "pending");
+	await plugin.applySettingsPatch({ hiddenPatternMode: "legacy" });
+	const restored = persistenceHarness(migrated.current);
+	await restored.plugin.loadSettings();
+	assert.equal(restored.plugin.settings.hiddenPatternMode, "legacy");
+	restored.plugin.saveData = async () => {
+		throw new Error("synthetic write failure");
+	};
+	await assert.rejects(
+		restored.plugin.applySettingsPatch({ hiddenPatternMode: "explicit" }),
+		/synthetic write failure/,
+	);
+	assert.equal(restored.plugin.settings.hiddenPatternMode, "legacy");
+});
+
+test("switching hidden sync publishes both filters before a single automatic pass", async (t) => {
+	const { plugin, a, disk, update, persistence } = await settingsHost(t);
+	const full = a.engine.fullSync.bind(a.engine);
+	const observed: boolean[] = [];
+	a.engine.fullSync = async (...args) => {
+		const settings = persistence.current!.settings;
+		assert.deepEqual(settings.syncPatterns, plugin.settings.syncPatterns);
+		assert.deepEqual(
+			settings.excludePatterns,
+			plugin.settings.excludePatterns,
+		);
+		assert.equal(settings.syncHiddenFiles, plugin.settings.syncHiddenFiles);
+		observed.push(settings.syncHiddenFiles);
+		return full(...args);
+	};
+	a.vault.put(".profile/keep", bytes("first"), false);
+	a.vault.put(".profile/cache/file", bytes("private"), false);
+	a.vault.put(".other/file", bytes("initial"), false);
+	await update({
+		syncPatterns: ["**", ".profile"],
+		excludePatterns: [".profile/cache/**"],
+		syncHiddenFiles: true,
+	});
+	assert.deepEqual(disk.files.get("vault/.other/file"), bytes("initial"));
+	assert.equal(disk.files.has("vault/.profile/cache/file"), false);
+	a.vault.put(".other/file", bytes("local only"), false);
+	a.vault.put(".profile/keep", bytes("second"), false);
+	a.vault.put(".profile/skip", bytes("private"), false);
+	await update({
+		syncPatterns: ["**", ".profile"],
+		excludePatterns: [".profile/cache", ".profile/skip"],
+		syncHiddenFiles: false,
+	});
+	assert.deepEqual(observed, [true, false]);
+	assert.deepEqual(disk.files.get("vault/.other/file"), bytes("initial"));
+	assert.deepEqual(disk.files.get("vault/.profile/keep"), bytes("second"));
+	assert.equal(disk.files.has("vault/.profile/skip"), false);
+});
+
+test("clearing includes cannot drop a hidden grant with a queued upload", async (t) => {
+	const { plugin, a, update } = await settingsHost(t);
+	await update({ syncPatterns: ["**", ".profile"], debounceDelay: 60000 });
+	a.vault.put(".profile/file.md", bytes("unsent"), false);
+	a.watcher["scheduleSync"](".profile/file.md", "upload");
+	await a.watcher.waitForPendingPersistence();
+	assert.ok(a.watcher.getDeferredEvents().length);
+	await assert.rejects(update({ syncPatterns: [] }));
+	assert.deepEqual(plugin.settings.syncPatterns, ["**", ".profile"]);
+});
+
+test("hidden opt-in can recover queued work but narrowing the selection waits", async (t) => {
+	const { plugin, a, update } = await settingsHost(t);
+	await update({ debounceDelay: 10000 });
+	a.vault.put("note.md", bytes("edit"));
+	a.watcher["scheduleSync"]("note.md", "upload");
+	await a.watcher.waitForPendingPersistence();
+	assert.ok(a.watcher.getDeferredEvents().length);
+	await update({ syncHiddenFiles: true, hiddenSyncPromptPending: false });
+	assert.equal(plugin.settings.syncHiddenFiles, true);
+	a.watcher["scheduleSync"]("note.md", "upload");
+	await a.watcher.waitForPendingPersistence();
+	await assert.rejects(update({ syncHiddenFiles: false }));
+	assert.equal(plugin.settings.syncHiddenFiles, true);
+});
 test("realtime settings retain queued events across disable and restart without stopping the scheduler", async (t) => {
 	const { a, scheduler, disk, update } = await settingsHost(t);
 	await update({ debounceDelay: 10000 });
@@ -850,4 +968,329 @@ test("connection changes revoke queued manual epoch retries across token ABA", a
 	assert.equal(reads, 0);
 	assert.equal(plugin.settings.manualSyncRequired, true);
 	assert.equal(scheduler["isRunning"], false);
+});
+
+test("an interrupted replacement keeps its destination and compatible selection", async (t) => {
+	const { plugin, a, update, persistence } = await settingsHost(t);
+	const state = a.index.getLocalIndex();
+	const scope = a.index.getEncryptionReplacementScope();
+	plugin.app.vault.configDir = scope.configDir;
+	state.replacementReceive = {
+		epoch: state.observedEpoch!,
+		operationId: "replacement",
+		scope,
+		initial: {},
+		applied: {},
+		watcherBoundary: {},
+	};
+	await persistence.persist();
+	const previous = structuredClone(persistence.current);
+	await assert.rejects(update({ remotePath: "elsewhere" }));
+	await assert.rejects(update({ syncPatterns: ["notes/**"] }));
+	await assert.rejects(update({ syncHiddenFiles: true }));
+	await assert.rejects(
+		persistence.persist({ excludePatterns: ["notes/**"] }),
+	);
+	assert.deepEqual(persistence.current, previous);
+	await update({ showSyncIndicator: false });
+	assert.deepEqual(
+		persistence.current?.localState?.replacementReceive,
+		state.replacementReceive,
+	);
+});
+
+test("startup routes a lost conflict copy PUT to full but preserves an accepted PUT", async (t) => {
+	const { plugin, a, persistence, disk } = await settingsHost(t);
+	const journal = new UploadJournal(a.client, a.index, () =>
+		persistence.persist(),
+	);
+	a.client.setUploadJournal(journal);
+	const content = bytes("a");
+	const sha = await computeSha256(content);
+	for (const accepted of [false, true]) {
+		const path = "vault/note (conflict).md";
+		const value = await journal.begin(
+			{ kind: "file", remotePath: "vault", path, rawSha256: sha },
+			path,
+			sha,
+			1,
+		);
+		if (accepted) {
+			await journal.recordAcceptance(value);
+		}
+		await journal.release(value.id, true, true, "unknown");
+		const result = await plugin.runFullSync(undefined, false);
+		assert.equal(result?.success === true, !accepted);
+		assert.equal(
+			persistence.current?.pendingUploads?.length ?? 0,
+			Number(accepted),
+		);
+		assert.equal(
+			a.index.getLocalIndex().files["note (conflict).md"],
+			undefined,
+		);
+	}
+	const [accepted] = a.index.uploadStore.getPendingUploads();
+	a.index.uploadStore.retireUpload(accepted!.id);
+	const path = "vault/pending.md";
+	a.vault.put("pending.md", content);
+	a.index.enqueueMutation("put", "pending.md", { sha256: sha });
+	const lost = await journal.begin(
+		{ kind: "file", remotePath: "vault", path, rawSha256: sha },
+		path,
+		sha,
+		1,
+	);
+	await journal.release(lost.id, true, true, "unknown");
+	a.index.uploadStore.stageUpload(accepted!);
+	disk.files.set(accepted!.path, content);
+	assert.equal((await plugin.runFullSync(undefined, false))?.success, true);
+	assert.equal(persistence.current?.pendingUploads, undefined);
+	assert.deepEqual(disk.files.get(path), content);
+});
+
+for (const unknown of [false, true]) {
+	test(`hidden opt-out pauses pending Force before automatic reconciliation${unknown ? " with an unknown PUT" : ""}`, async (t) => {
+		const { plugin, a, disk, update, persistence } = await settingsHost(t);
+		a.client.setUploadJournal(
+			new UploadJournal(
+				a.client,
+				a.index,
+				() => persistence.persist(),
+				() => plugin["forceRecovery"] ?? plugin["encryptionTransition"],
+			),
+		);
+		await update({
+			syncHiddenFiles: true,
+			hiddenSyncPromptPending: false,
+			excludePatterns: [],
+		});
+		for (let i = 0; i < 5; i++) {
+			a.vault.put(".hidden/" + i + ".md", bytes("offline"), false);
+		}
+		const plan = await prepareForceReplacement(
+			plugin["forceReplacementDependencies"](),
+			"from_local",
+		);
+		assert.ok(plan);
+		confirmForceReplacementPlan(plan);
+		disk.beforeRequest = async (method, _endpoint, path) => {
+			if (method === "PUT" && path.startsWith("vault/.hidden/")) {
+				throw unknown
+					? new Error("offline")
+					: new UploadRefused("offline");
+			}
+		};
+		const result = await a.engine.forceSyncFromLocal({
+			forceReplacement: { plan, backupMode: "without-backup" },
+		});
+		assert.equal(result.success, false);
+		const pending = structuredClone(
+			plugin["forceRecovery"]?.direct?.pendingFiles,
+		);
+		assert.equal(pending?.length, unknown ? 6 : 5);
+		const uploads = a.index.uploadStore.getPendingUploads();
+		assert.equal(uploads.length > 0, unknown);
+		for (const upload of uploads) {
+			assert.equal(upload.operationId, plugin["forceRecovery"]?.id);
+		}
+		const before = structuredClone(disk.files);
+		let writes = 0;
+		disk.beforeRequest = async (method) => {
+			if (method !== "GET") {
+				writes++;
+			}
+		};
+		await update({
+			syncHiddenFiles: false,
+			hiddenSyncPromptPending: false,
+		});
+		assert.equal(plugin.settings.syncHiddenFiles, false);
+		assert.equal((await a.engine.fullSync()).success, false);
+		assert.deepEqual(
+			plugin["forceRecovery"]?.direct?.pendingFiles,
+			pending,
+		);
+		if (unknown) {
+			const id = plugin["forceRecovery"]?.id;
+			assert.ok(id);
+			await plugin.restorePendingForceSelection(id, () => true);
+			await assert.rejects(update({ syncHiddenFiles: true }));
+			assert.equal(plugin.settings.syncHiddenFiles, false);
+			await plugin.reviewPendingUploads(false);
+			assert.equal(
+				plugin.getRecoveryStatus()?.uploadCount,
+				uploads.length,
+			);
+			assert.equal(plugin.getRecoveryStatus()?.canReceiveNew, false);
+			assert.equal(plugin.getRecoveryStatus()?.id, null);
+			assert.equal(plugin["forceRecovery"]?.id, id);
+		}
+		assert.deepEqual(a.index.uploadStore.getPendingUploads(), uploads);
+		assert.deepEqual(disk.files, before);
+		assert.equal(writes, 0);
+	});
+}
+
+test("restoring Force expands includes only after all conflicting work settles", async (t) => {
+	for (const syncPatterns of [["A/**", "B/**"], []]) {
+		const { plugin, a, disk, update, persistence, dispose } =
+			await settingsHost(t);
+		const excludePatterns = ["B/private.md"];
+		await update({ syncPatterns, excludePatterns });
+		a.vault.put("B/note.md", bytes("selected"), false);
+		a.vault.put("B/private.md", bytes("excluded"), false);
+		const plan = await prepareForceReplacement(
+			plugin["forceReplacementDependencies"](),
+			"from_local",
+		);
+		assert.ok(plan);
+		confirmForceReplacementPlan(plan);
+		disk.beforeRequest = async (method, _endpoint, path) => {
+			if (method === "PUT" && path === "vault/B/note.md") {
+				throw new UploadRefused("offline");
+			}
+		};
+		const result = await a.engine.forceSyncFromLocal({
+			forceReplacement: { plan, backupMode: "without-backup" },
+		});
+		assert.equal(result.success, false);
+		disk.beforeRequest = undefined;
+		a.engine.pause();
+		await update({ syncPatterns: ["A/**"] });
+		const state = plugin["forceRecovery"];
+		assert.ok(state);
+		assert.equal(plugin.getRecoveryStatus()?.restoreId, state.id);
+		const restore = () =>
+			plugin.restorePendingForceSelection(state.id, () => true);
+		const wait = a.watcher.waitForPendingPersistence.bind(a.watcher);
+		const action = a.index.enqueuePhysicalAction(
+			"delete-remote",
+			"A/old.md",
+		);
+		await assert.rejects(restore());
+		a.index.completePhysicalAction(action.id);
+		a.watcher.waitForPendingPersistence = async () => {
+			await wait();
+			plugin["forceRecovery"] = { ...state, id: "another-force" };
+		};
+		await assert.rejects(restore());
+		assert.equal(plugin["forceRecovery"]?.id, "another-force");
+		plugin["forceRecovery"] = state;
+		a.watcher.waitForPendingPersistence = async () => {
+			a.watcher.loadDeferredEvents([
+				{
+					id: "late",
+					action: "upload",
+					path: "A/new.md",
+					createdAt: Date.now(),
+					...a.engine.getWatcherCausalContext(),
+				},
+			]);
+			await wait();
+		};
+		await assert.rejects(restore());
+		a.watcher.waitForPendingPersistence = wait;
+		assert.equal(a.watcher.getDeferredEvents().length, 1);
+		await assert.rejects(restore());
+		a.watcher.loadDeferredEvents([]);
+		assert.deepEqual(plugin.settings.syncPatterns, ["A/**"]);
+		assert.equal(plugin["forceRecovery"], state);
+		await restore();
+		const saved = structuredClone(persistence.current);
+		assert.deepEqual(saved?.settings.syncPatterns, syncPatterns);
+		assert.deepEqual(saved?.settings.excludePatterns, excludePatterns);
+		assert.equal(saved?.forceRecovery?.id, state.id);
+		plugin.loadData = async () => saved;
+		await plugin.loadSettings();
+		assert.equal(plugin.getRecoveryStatus()?.restoreId, null);
+		a.engine.resume();
+		assert.equal((await plugin.runFullSync())?.success, true);
+		assert.equal(plugin["forceRecovery"], null);
+		assert.deepEqual(disk.files.get("vault/B/note.md"), bytes("selected"));
+		assert.equal(disk.files.has("vault/B/private.md"), false);
+		await dispose();
+	}
+});
+
+test("a pending conflict allows widening the include list", async (t) => {
+	for (const encrypted of [false, true]) {
+		const { plugin, a, disk, update, dispose } = await settingsHost(
+			t,
+			encrypted,
+		);
+		const path = "note.md";
+		await update({ syncPatterns: [path], debounceDelay: 60000 });
+		const b = device(disk, "other", a.client["encryptionService"]);
+		try {
+			await b.full();
+			a.vault.put(path, bytes("local"), false);
+			a.watcher.loadDeferredEvents([
+				{
+					path,
+					action: "upload",
+					id: "saved",
+					createdAt: Date.now(),
+					...a.engine.getWatcherCausalContext(),
+				},
+			]);
+			await a.saved();
+			b.vault.put(path, bytes("remote"));
+			await b.full();
+			assert.equal((await a.engine.fullSync()).success, false);
+			a.assertLocal(path, "local");
+			assert.equal(a.watcher.getDeferredEvents().length, 1);
+			await assert.rejects(update({ syncPatterns: ["other.md"] }));
+			await assert.rejects(
+				update({
+					syncPatterns: [path, "*.md"],
+					excludePatterns: ["skip/**"],
+				}),
+			);
+			const mode = encrypted ? "before-manual-sync" : "automatic";
+			await update(
+				{
+					syncPatterns: encrypted ? [] : [path, "note_conflict_*.md"],
+					excludePatterns: [...plugin.settings.excludePatterns],
+				},
+				mode,
+			);
+			if (encrypted) {
+				assert.equal(a.watcher.getDeferredEvents().length, 1);
+				await plugin.runFullSync({ trigger: "manual" }, false);
+			}
+			assert.deepEqual(a.watcher.getDeferredEvents(), []);
+			const copies = (await a.adapter.listSyncablePaths()).filter((p) =>
+				p.startsWith("note_conflict_"),
+			);
+			assert.equal(copies.length, 1);
+			await b.full();
+			for (const d of [a, b]) {
+				d.assertLocal(path, "remote");
+				d.assertLocal(copies[0]!, "local");
+			}
+			await a.full();
+			assert.deepEqual(
+				(await a.adapter.listSyncablePaths()).filter((p) =>
+					p.startsWith("note_conflict_"),
+				),
+				copies,
+			);
+			if (encrypted) {
+				a.watcher.loadDeferredEvents([
+					{
+						path,
+						action: "upload",
+						id: "saved",
+						createdAt: Date.now(),
+						...a.engine.getWatcherCausalContext(),
+					},
+				]);
+				await assert.rejects(update({ syncPatterns: [path] }));
+			}
+		} finally {
+			await b.stop();
+			await dispose();
+		}
+	}
 });

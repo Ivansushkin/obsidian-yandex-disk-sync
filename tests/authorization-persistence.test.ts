@@ -168,9 +168,9 @@ test("accepted authorization survives unload publication revocation and later sn
 		const entered = deferred();
 		const release = deferred();
 		plugin.saveData = async (data) => {
-			writes.push(structuredClone(data));
 			entered.resolve();
 			await release.promise;
+			writes.push(structuredClone(data));
 		};
 		const update = persistence.persistAuthentication(
 			logout
@@ -191,9 +191,19 @@ test("accepted authorization survives unload publication revocation and later sn
 		await entered.promise;
 		logger.configure({ consoleEnabled: false, fileEnabled: false });
 		plugin.onunload();
+		const restored = persistenceHarness();
+		restored.plugin.app = plugin.app;
+		restored.plugin.loadData = async () => structuredClone(writes.at(-1));
+		const loading = restored.plugin.loadSettings();
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		const prematureWrites = restored.writes.length;
 		release.resolve();
 		await rejected;
-		await persistence.idle();
+		await loading;
+		assert.equal(prematureWrites, 0);
+		const count = writes.length;
+		await assert.rejects(persistence.persist(), /unloaded/);
+		assert.equal(writes.length, count);
 		assert.equal(
 			plugin.settings.yandexTokenSecret,
 			logout ? "synthetic-old" : "",
@@ -208,8 +218,6 @@ test("accepted authorization survives unload publication revocation and later sn
 		);
 		assert.equal(stored.manualSyncRequired, true);
 		assert.equal(stored.encryptionPassword, null);
-		const restored = persistenceHarness(writes.at(-1));
-		await restored.plugin.loadSettings();
 		assert.equal(
 			restored.plugin.settings.oauthAuthorization?.grantId,
 			logout ? undefined : "grant",

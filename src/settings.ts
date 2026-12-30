@@ -1,4 +1,8 @@
-import type { UserSettingsPatch } from "./settings-workflow";
+import {
+	prepareSettingsPatch,
+	type SettingsSyncMode,
+	type UserSettingsPatch,
+} from "./settings-workflow";
 /**
  * Yandex Disk Sync plugin settings
  */
@@ -7,12 +11,12 @@ import {
 	App,
 	type BaseComponent,
 	ButtonComponent,
+	Notice,
 	PluginSettingTab,
 	type Setting,
 	type SettingDefinitionGroup,
 	type SettingDefinitionItem,
 	type SettingDefinitionRender,
-	TextAreaComponent,
 	TextComponent,
 	ToggleComponent,
 	setIcon,
@@ -26,6 +30,7 @@ import {
 	t,
 } from "./i18n/index";
 import { logger } from "./utils/logger";
+import { isExplicitHiddenPattern, normalizePath } from "./utils/path-utils";
 import {
 	clearLogsWithConfirmation,
 	copyLogTail,
@@ -44,8 +49,14 @@ import {
 import type { BackupInfo, RemoteEncryptionManifest } from "./types";
 import { YandexApiError } from "./api/yandex-client";
 import { UnsupportedHistoricalDataError } from "./compatibility-errors";
-import { DecisionModal } from "./ui/decision-modal";
+import {
+	DecisionModal,
+	confirmHiddenPatterns,
+	confirmHiddenSync,
+} from "./ui/decision-modal";
 import type { ForceDirection } from "./sync/workflows/force-controller";
+
+type PatternKey = "syncPatterns" | "excludePatterns";
 
 export class YandexDiskSyncSettingTab extends PluginSettingTab {
 	plugin: YandexDiskSyncPlugin;
@@ -77,6 +88,11 @@ export class YandexDiskSyncSettingTab extends PluginSettingTab {
 	private encryptionToggle: ToggleComponent | null = null;
 	private encryptionSpinner: HTMLElement | null = null;
 	private pendingAction = false;
+	private patternDraft: Partial<Record<PatternKey, string>> | null = null;
+	private patternInputs: HTMLTextAreaElement[] = [];
+	private refreshFilters?: () => void;
+	private refreshRecovery?: () => void;
+	private savingPatterns = false;
 	private connectionMethod: "manual" | "oauth" | null = null;
 	private renderGeneration = 0;
 	private displayed = false;
@@ -141,9 +157,136 @@ export class YandexDiskSyncSettingTab extends PluginSettingTab {
 		this.renderGeneration++;
 		this.plugin.encryptionStateChangeCallback = null;
 		super.hide();
+		this.savePatternsOnExit();
+	}
+
+	/** A background sync can start while the user is editing. Reopening cancels the wait. */
+	private savePatternsOnExit(): void {
+		if (
+			this.displayed ||
+			this.savingPatterns ||
+			this.plugin.isPluginUnloaded() ||
+			!this.patternDraft
+		) {
+			return;
+		}
+		if (
+			this.plugin.isConfigurationBusy() ||
+			this.plugin.isAuthorizationPending()
+		) {
+			if (!this.activityUnsubscribers.length) {
+				const retry = () =>
+					queueMicrotask(() => this.savePatternsOnExit());
+				this.activityUnsubscribers = [
+					this.plugin.onSyncActivityChange(retry),
+					this.plugin.onAuthorizationStateChange(retry),
+				];
+			}
+			return;
+		}
+		this.detachActivity();
+		void this.savePatterns("automatic");
+	}
+
+	private explicitPatterns(includes: string[]): string[] {
+		return includes
+			.filter((rule) =>
+				isExplicitHiddenPattern(rule, this.app.vault.configDir),
+			)
+			.map(normalizePath);
+	}
+
+	/** Keep previously declined rules inactive until the user accepts or replaces them. */
+	private getPatternPatch(): UserSettingsPatch | null {
+		const draft = this.patternDraft;
+		if (!draft) {
+			return null;
+		}
+		const patterns = (key: PatternKey) =>
+			draft[key]
+				?.split("\n")
+				.map((line) => line.trim())
+				.filter(Boolean) ?? this.plugin.settings[key];
+		const patch = {
+			syncPatterns: patterns("syncPatterns"),
+			excludePatterns: patterns("excludePatterns"),
+		};
+		const settings = this.plugin.settings;
+		if (!prepareSettingsPatch(settings, patch).hasChanges) {
+			return null;
+		}
+		if (settings.hiddenPatternMode !== "explicit") {
+			const before = new Set(
+				this.explicitPatterns(settings.syncPatterns),
+			);
+			const after = this.explicitPatterns(patch.syncPatterns);
+			if (
+				(before.size || after.length) &&
+				!after.some((rule) => before.has(rule))
+			) {
+				return { ...patch, hiddenPatternMode: "explicit" };
+			}
+		}
+		return patch;
+	}
+
+	/** Never start a replacement or expose hidden files with stale exclusions. */
+	private hasUnappliedPatterns(): boolean {
+		if (!this.getPatternPatch()) {
+			return false;
+		}
+		this.plugin.showSettingsNotice(t("settings.patterns_apply_hint"));
+		return true;
+	}
+
+	/** Resolve both lists first, then publish the final selection in a single save. */
+	private async savePatterns(
+		mode: SettingsSyncMode,
+		change?: Pick<
+			UserSettingsPatch,
+			"syncHiddenFiles" | "hiddenSyncPromptPending" | "hiddenPatternMode"
+		>,
+	): Promise<boolean> {
+		const patterns = this.getPatternPatch();
+		if (!patterns && !change) {
+			this.patternDraft = null;
+			return true;
+		}
+		const patch = { ...patterns, ...change };
+		const draft = this.patternDraft;
+		this.savingPatterns = true;
+		try {
+			if (this.displayed) {
+				this.updateActivity();
+			}
+			await this.plugin.applySettingsPatch(patch, mode);
+			if (this.patternDraft === draft) {
+				this.patternDraft = null;
+			}
+			return !this.plugin.isPluginUnloaded();
+		} catch (error) {
+			if (this.plugin.isPluginUnloaded()) {
+				return false;
+			}
+			if (prepareSettingsPatch(this.plugin.settings, patch).hasChanges) {
+				this.showSaveFailure(error);
+			} else if (this.patternDraft === draft) {
+				// The automatic sync failed after publication. Its status owns the error.
+				this.patternDraft = null;
+			}
+			return false;
+		} finally {
+			this.savingPatterns = false;
+			if (this.displayed && !this.plugin.isPluginUnloaded()) {
+				this.updateActivity();
+			}
+		}
 	}
 
 	private detachActivity(): void {
+		this.refreshRecovery = undefined;
+		this.refreshFilters = undefined;
+		this.patternInputs = [];
 		for (const unsubscribe of this.activityUnsubscribers) {
 			unsubscribe();
 		}
@@ -167,6 +310,7 @@ export class YandexDiskSyncSettingTab extends PluginSettingTab {
 
 	private isActionUnavailable(): boolean {
 		return (
+			this.savingPatterns ||
 			this.pendingAction ||
 			this.plugin.isAuthorizationPending() ||
 			this.plugin.isConfigurationBusy() ||
@@ -198,6 +342,14 @@ export class YandexDiskSyncSettingTab extends PluginSettingTab {
 	/** Update controls in place so progress never replaces focused settings. */
 	private updateActivity(): void {
 		const busy = this.isActionUnavailable();
+		if (!busy) {
+			this.refreshRecovery?.();
+		}
+		this.refreshFilters?.();
+		// Native disabled fields lose focus when a background sync starts.
+		for (const input of this.patternInputs) {
+			input.readOnly = busy;
+		}
 		this.controlsEl?.setAttribute("aria-busy", String(busy));
 		const manualAuthorized =
 			this.plugin.settings.authMethod === "manual" &&
@@ -365,15 +517,23 @@ export class YandexDiskSyncSettingTab extends PluginSettingTab {
 			) {
 				return;
 			}
-			this.plugin.showSettingsNotice(
-				formatOperationFailure(
-					createSyncFailure(error, {
-						stage: "persisting",
-						action: "local",
-					}).summary,
-				),
-			);
+			this.showSaveFailure(error);
 			this.renderSettings(patch.language === undefined);
+		}
+	}
+
+	/** A filter save can fail after Obsidian has removed the settings notice. */
+	private showSaveFailure(error: unknown): void {
+		const message = formatOperationFailure(
+			createSyncFailure(error, {
+				stage: "persisting",
+				action: "local",
+			}).summary,
+		);
+		if (this.displayed) {
+			this.plugin.showSettingsNotice(message);
+		} else {
+			new Notice(message);
 		}
 	}
 
@@ -1182,7 +1342,10 @@ export class YandexDiskSyncSettingTab extends PluginSettingTab {
 					.setCta()
 					.then((control) => this.trackControl(control))
 					.onClick(() => {
-						if (this.isRemoteActionUnavailable()) {
+						if (
+							this.isRemoteActionUnavailable() ||
+							this.hasUnappliedPatterns()
+						) {
 							return;
 						}
 						void this.plugin.runForceSyncFromLocal();
@@ -1195,7 +1358,10 @@ export class YandexDiskSyncSettingTab extends PluginSettingTab {
 					.setCta()
 					.then((control) => this.trackControl(control))
 					.onClick(() => {
-						if (this.isRemoteActionUnavailable()) {
+						if (
+							this.isRemoteActionUnavailable() ||
+							this.hasUnappliedPatterns()
+						) {
 							return;
 						}
 						void this.plugin.runForceSyncFromRemote();
@@ -1247,7 +1413,10 @@ export class YandexDiskSyncSettingTab extends PluginSettingTab {
 							toggle.setValue(
 								this.plugin.settings.enableEncryption,
 							);
-							if (this.isRemoteActionUnavailable()) {
+							if (
+								this.isRemoteActionUnavailable() ||
+								this.hasUnappliedPatterns()
+							) {
 								return;
 							}
 							await this.runSettingsAction(async (isCurrent) => {
@@ -1296,7 +1465,10 @@ export class YandexDiskSyncSettingTab extends PluginSettingTab {
 										this.trackControl(control, false, true);
 									})
 									.onClick(async () => {
-										if (this.isRemoteActionUnavailable()) {
+										if (
+											this.isRemoteActionUnavailable() ||
+											this.hasUnappliedPatterns()
+										) {
 											return;
 										}
 										await this.runSettingsAction(
@@ -1339,84 +1511,285 @@ export class YandexDiskSyncSettingTab extends PluginSettingTab {
 		];
 	}
 
+	private async confirmRecoveryAction(
+		id: string,
+		kind: "restore" | "retire",
+	): Promise<void> {
+		if (this.hasUnappliedPatterns()) {
+			return;
+		}
+		const label = t(kind === "restore" ? "force.restore" : "force.retire");
+		await this.runSettingsAction(async (current) => {
+			const choice = await new Promise<"yes" | null>((resolve) =>
+				new DecisionModal<"yes" | null>(
+					this.app,
+					label,
+					t(
+						kind === "restore"
+							? "force.restore_confirm"
+							: "force.retire_confirm",
+					),
+					[
+						{ label, value: "yes", warning: true },
+						{ label: t("force.epoch_later"), value: null },
+					],
+					null,
+					resolve,
+				).open(),
+			);
+			if (!choice || !current()) {
+				return;
+			}
+			if (kind === "restore") {
+				const previous = this.plugin.settings;
+				await this.plugin.restorePendingForceSelection(id, current);
+				if (this.plugin.settings !== previous) {
+					// Whitespace-only edits still describe the old selection.
+					this.patternDraft = null;
+					this.renderSettings(false);
+				}
+			} else {
+				await this.plugin.retireSupersededForce(id);
+			}
+		});
+	}
+
+	/** Keep the row mounted so a new or resolved receipt never rebuilds the tab. */
+	private renderRecoverySettings(setting: Setting): void {
+		let pending: ReturnType<YandexDiskSyncPlugin["getRecoveryStatus"]>;
+		const review = async (receive: boolean) => {
+			if (receive && this.hasUnappliedPatterns()) {
+				return;
+			}
+			await this.runSettingsAction(() =>
+				this.plugin.reviewPendingUploads(receive),
+			);
+		};
+		const action = (label: string, click: () => Promise<void>) => {
+			const button = new ButtonComponent(setting.controlEl)
+				.setButtonText(t(label))
+				.onClick(click);
+			this.trackControl(button, false, true);
+			return button.buttonEl;
+		};
+		action("force.check_again", async () => {
+			if (pending?.uploadCount) {
+				await review(false);
+			} else if (pending) {
+				await this.runFullSyncFromSettings();
+			}
+		});
+		const receive = action("uploads.receive", async () => {
+			if (pending?.canReceiveNew) {
+				await review(true);
+			}
+		});
+		const restore = action("force.restore", async () => {
+			if (pending?.restoreId) {
+				await this.confirmRecoveryAction(pending.restoreId, "restore");
+			}
+		});
+		const retire = action("force.retire", async () => {
+			if (pending?.id) {
+				await this.confirmRecoveryAction(pending.id, "retire");
+			}
+		});
+		this.refreshRecovery = () => {
+			const previous = pending;
+			pending = this.plugin.getRecoveryStatus();
+			setting.settingEl.toggle(Boolean(pending));
+			if (pending && pending.message !== previous?.message) {
+				setting.setDesc(pending.message);
+			}
+			receive.toggle(Boolean(pending?.canReceiveNew));
+			restore.toggle(Boolean(pending?.restoreId));
+			retire.toggle(Boolean(pending?.id));
+		};
+		this.refreshRecovery();
+	}
+
 	private getFilterSettings(): SettingDefinitionRender[] {
 		return [
-			this.defineSetting(
-				"settings.sync_config_folder",
-				(setting) => {
-					setting
-						.setDesc(t("settings.sync_config_folder_desc"))
-						.addToggle((toggle) =>
-							toggle
-								.setValue(this.plugin.settings.syncDotObsidian)
-								.then((control) => this.trackControl(control))
-								.onChange(async (value) => {
-									if (this.isActionUnavailable()) {
-										return;
-									}
-									await this.applyDraft({
-										syncDotObsidian: value,
-									});
-								}),
-						);
-				},
-				["settings.file_filters_section"],
+			this.defineSetting("force.check_again", (setting) =>
+				this.renderRecoverySettings(setting),
 			),
 			this.defineSetting("settings.include_patterns", (setting) => {
-				setting
-					.setDesc(t("settings.include_patterns_desc"))
-					.addTextArea((textArea: TextAreaComponent) => {
-						textArea
-							.setPlaceholder(
-								t("settings.include_patterns_placeholder"),
-							)
-							.setValue(
-								this.plugin.settings.syncPatterns.join("\n"),
-							)
-							.then((control) => this.trackControl(control))
-							.onChange(async (value) => {
-								if (this.isActionUnavailable()) {
-									return;
-								}
-								await this.applyDraft({
-									syncPatterns: value
-										.split("\n")
-										.map((s) => s.trim())
-										.filter((s) => s.length > 0),
-								});
-							});
-						textArea.inputEl.rows = 4;
-						textArea.inputEl.cols = 30;
-					});
+				setting.setDesc(t("settings.include_patterns_desc"));
+				this.renderPatternField(
+					setting,
+					"syncPatterns",
+					t("settings.include_patterns_placeholder"),
+				);
 			}),
 			this.defineSetting("settings.exclude_patterns", (setting) => {
-				setting
-					.setDesc(t("settings.exclude_patterns_desc"))
-					.addTextArea((textArea: TextAreaComponent) => {
-						textArea
-							.setPlaceholder(
-								t("settings.exclude_patterns_placeholder"),
-							)
-							.setValue(
-								this.plugin.settings.excludePatterns.join("\n"),
-							)
-							.then((control) => this.trackControl(control))
-							.onChange(async (value) => {
-								if (this.isActionUnavailable()) {
-									return;
-								}
-								await this.applyDraft({
-									excludePatterns: value
-										.split("\n")
-										.map((s) => s.trim())
-										.filter((s) => s.length > 0),
-								});
-							});
-						textArea.inputEl.rows = 4;
-						textArea.inputEl.cols = 30;
-					});
+				setting.setDesc(t("settings.exclude_patterns_desc"));
+				setting.descEl.createEl("p", {
+					text: t("settings.patterns_apply_hint"),
+				});
+				this.renderPatternField(
+					setting,
+					"excludePatterns",
+					t("settings.exclude_patterns_placeholder"),
+				);
 			}),
+			this.defineSetting(
+				"settings.sync_hidden",
+				(setting) => this.renderHiddenFilter(setting),
+				["settings.file_filters_section"],
+			),
 		];
+	}
+
+	/** Explain the effect of the draft without inspecting vault contents. */
+	private renderHiddenFilter(setting: Setting): void {
+		const generation = this.renderGeneration;
+		setting.setDesc(t("settings.sync_hidden_desc"));
+		setting.descEl.addClass("yd-hidden-filter");
+		const pending = setting.descEl.createDiv({
+			attr: { role: "status" },
+		});
+		const summary = setting.descEl.createDiv();
+		const activate = new ButtonComponent(setting.descEl)
+			.setButtonText(t("settings.hidden_pattern_apply"))
+			.onClick(async () => {
+				if (!this.displayed || generation !== this.renderGeneration) {
+					return;
+				}
+				await this.runSettingsAction(async (current) => {
+					const draft = this.patternDraft;
+					if (
+						(await confirmHiddenPatterns(this.app)) &&
+						current() &&
+						!this.plugin.isAuthorizationPending() &&
+						draft === this.patternDraft
+					) {
+						await this.savePatterns("automatic", {
+							hiddenPatternMode: "explicit",
+						});
+					}
+				});
+			});
+		this.trackControl(activate);
+		setting.addToggle((toggle) => {
+			// Publication may precede a long sync. Refresh on publication, not every progress event.
+			let lastSettings: typeof this.plugin.settings | undefined;
+			let lastDraft: typeof this.patternDraft;
+			this.refreshFilters = () => {
+				const settings = this.plugin.settings;
+				if (
+					lastSettings === settings &&
+					lastDraft === this.patternDraft
+				) {
+					return;
+				}
+				lastSettings = settings;
+				lastDraft = this.patternDraft;
+				toggle.setValue(settings.syncHiddenFiles);
+				const patch = this.getPatternPatch();
+				if (Boolean(patch) !== Boolean(pending.textContent)) {
+					pending.setText(
+						patch ? t("settings.patterns_unsaved") : "",
+					);
+				}
+				const rules = this.explicitPatterns(
+					patch?.syncPatterns ?? settings.syncPatterns,
+				);
+				const legacy =
+					(patch?.hiddenPatternMode ?? settings.hiddenPatternMode) !==
+					"explicit";
+				activate.buttonEl.toggle(legacy && rules.length > 0);
+				const first = rules[0];
+				if (!first) {
+					summary.empty();
+					return;
+				}
+				const pattern =
+					first.length > 36 ? first.slice(0, 35) + "…" : first;
+				const label =
+					rules.length > 1
+						? pattern + " (+" + (rules.length - 1) + ")"
+						: pattern;
+				const key = legacy
+					? "settings.hidden_pattern_legacy"
+					: patch
+						? "settings.hidden_pattern_draft"
+						: "settings.hidden_pattern_active";
+				const broad = rules.some(
+					(rule) => rule === ".*/**" || rule === ".*",
+				);
+				summary.setText(
+					t(key, { pattern: label }) +
+						(broad && !legacy
+							? " " + t("settings.hidden_pattern_broad")
+							: ""),
+				);
+			};
+			this.refreshFilters();
+			this.trackControl(toggle);
+			toggle.onChange(async (value) => {
+				toggle.setValue(this.plugin.settings.syncHiddenFiles);
+				if (!this.displayed || generation !== this.renderGeneration) {
+					return;
+				}
+				await this.runSettingsAction(async (current) => {
+					const draft = this.patternDraft;
+					if (
+						value &&
+						!(await confirmHiddenSync(
+							this.app,
+							false,
+							Boolean(this.getPatternPatch()),
+						))
+					) {
+						return;
+					}
+					if (
+						current() &&
+						!this.plugin.isAuthorizationPending() &&
+						draft === this.patternDraft
+					) {
+						await this.savePatterns("automatic", {
+							syncHiddenFiles: value,
+							hiddenSyncPromptPending: false,
+						});
+					}
+				});
+			});
+		});
+	}
+
+	/** Keep raw text across settings renders without exposing partial globs to sync. */
+	private renderPatternField(
+		setting: Setting,
+		key: PatternKey,
+		placeholder: string,
+	): void {
+		const generation = this.renderGeneration;
+		setting.addTextArea((control) => {
+			control
+				.setPlaceholder(placeholder)
+				.setValue(
+					this.patternDraft?.[key] ??
+						this.plugin.settings[key].join("\n"),
+				)
+				.onChange((value) => {
+					if (
+						this.displayed &&
+						generation === this.renderGeneration &&
+						!this.isActionUnavailable()
+					) {
+						this.patternDraft = {
+							...this.patternDraft,
+							[key]: value,
+						};
+						this.refreshFilters?.();
+					}
+				});
+			control.inputEl.rows = 4;
+			control.inputEl.cols = 30;
+			this.patternInputs.push(control.inputEl);
+			control.inputEl.readOnly = this.isActionUnavailable();
+		});
 	}
 
 	private getLoggingSettings(): SettingDefinitionRender[] {
@@ -1503,7 +1876,10 @@ export class YandexDiskSyncSettingTab extends PluginSettingTab {
 						this.trackControl(control, false, true);
 					})
 					.onClick(async () => {
-						if (this.isRemoteActionUnavailable()) {
+						if (
+							this.isRemoteActionUnavailable() ||
+							this.hasUnappliedPatterns()
+						) {
 							return;
 						}
 						await this.runSettingsAction(async (isCurrent) => {
@@ -1630,7 +2006,12 @@ export class YandexDiskSyncSettingTab extends PluginSettingTab {
 			return;
 		}
 		try {
-			await this.plugin.runFullSync();
+			if (
+				!this.patternDraft ||
+				(await this.savePatterns("before-manual-sync"))
+			) {
+				await this.plugin.runFullSync();
+			}
 		} catch {
 			// The shared status owns synchronization errors.
 		} finally {

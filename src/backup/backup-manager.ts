@@ -1,3 +1,4 @@
+import { isUploadPending } from "../errors";
 import { OperationFailure, type FailureSummary } from "../errors";
 import type { OperationBackupChoice } from "./operation-backup-choice";
 import type { EncryptionBackupProof } from "../crypto/encryption-transition";
@@ -7,9 +8,17 @@ import type { EncryptionBackupProof } from "../crypto/encryption-transition";
 
 import { Zip, ZipDeflate, ZipPassThrough } from "fflate";
 import type { YandexDiskSyncSettings, BackupInfo } from "../types";
-import { YandexDiskClient, YandexApiError } from "../api/yandex-client";
+import {
+	getVerifiedRawSha256,
+	YandexDiskClient,
+	YandexApiError,
+} from "../api/yandex-client";
 import { VaultAdapter } from "../api/vault-adapter";
-import { getAncestorDirectories, joinPath } from "../utils/path-utils";
+import {
+	getAncestorDirectories,
+	joinPath,
+	matchBackupName,
+} from "../utils/path-utils";
 import { logger } from "../utils/logger";
 import { computeSha256 } from "../utils/hash-utils";
 import {
@@ -40,6 +49,8 @@ export interface BackupResult {
 	remoteFingerprint?: string;
 	sha256?: string;
 	snapshotDigest?: string;
+	/** Ephemeral proof for the Force deletion plan, never part of a checkpoint. */
+	archiveHashes?: ReadonlyMap<string, string>;
 	error?: string;
 	failure?: FailureSummary;
 	failureCause?: OperationFailure;
@@ -241,6 +252,14 @@ export class BackupManager {
 				remoteFingerprint: uploaded.remoteFingerprint,
 				sha256: uploaded.sha256,
 				snapshotDigest: snapshot.digest,
+				archiveHashes: fullForce
+					? new Map(
+							snapshot.identities.map(({ path, sha256 }) => [
+								path,
+								sha256,
+							]),
+						)
+					: undefined,
 			};
 		} catch (error) {
 			const failure = new OperationFailure(error, {
@@ -299,6 +318,9 @@ export class BackupManager {
 					true,
 				);
 			} catch (error) {
+				if (isUploadPending(error)) {
+					throw error;
+				}
 				uploadError = error;
 			}
 
@@ -307,7 +329,7 @@ export class BackupManager {
 				const readback =
 					await this.yandexClient.downloadStableRawFile(backupPath);
 				if (readback) {
-					const actualSha256 = await computeSha256(readback.raw);
+					const actualSha256 = await getVerifiedRawSha256(readback);
 					if (
 						actualSha256 === expectedSha256 &&
 						bytesEqual(readback.raw, content)
@@ -370,7 +392,8 @@ export class BackupManager {
 			"encryptionProfileId",
 			"syncPatterns",
 			"excludePatterns",
-			"syncDotObsidian",
+			"syncHiddenFiles",
+			"hiddenPatternMode",
 		] as const;
 		const snapshot = JSON.stringify(
 			contextKeys.map((key) => settings[key]),
@@ -399,11 +422,8 @@ export class BackupManager {
 	 * Parse backup filename to extract creation date
 	 */
 	private parseBackupName(name: string): Date | null {
-		// Accept historical second-resolution names and current random-suffix names.
-		const match = name.match(
-			/^backup_(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-(\d{2})(?:-(\d{3})_[A-Za-z0-9_-]{16})?(?:\.enc)?\.zip$/,
-		);
-		if (!match || match.length < 7) {
+		const match = matchBackupName(name);
+		if (!match) {
 			return null;
 		}
 

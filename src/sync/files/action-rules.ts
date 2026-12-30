@@ -12,31 +12,45 @@ import { getRecordValue } from "../../utils/record-utils";
 export type PhysicalDeleteFingerprintDecision =
 	"match" | "missing-expected" | "missing-current" | "mismatch";
 
-/**
- * Decide whether a durable deletion is still authorized by canonical state.
- */
-export function isPhysicalDeleteAuthorized(
+/** Decide once per fresh snapshot whether to execute, retain or retire the deletion. */
+export function classifyPhysicalDelete(
 	action: PendingPhysicalAction,
 	canonical: SyncIndex,
-): boolean {
+): "authorized" | "deferred" | "cancelled" {
 	if (action.epoch !== canonical.epoch) {
-		return false;
+		return "cancelled";
+	}
+	// A pending MOVE owns its source until the destination is verified.
+	if (
+		Object.values(canonical.moves).some(
+			(move) =>
+				move.pending &&
+				(action.path === move.fromPath ||
+					(move.kind === "folder" &&
+						action.path.startsWith(move.fromPath + "/"))),
+		)
+	) {
+		return "deferred";
 	}
 	const metadata = getRecordValue(canonical.files, action.path);
-	if (action.origin === "force-reset") {
-		return metadata === undefined || metadata.deleted === true;
+	if (action.origin === "force-reset" && metadata === undefined) {
+		return "authorized";
 	}
 	if (action.origin === "rejected-upload" && action.targetPath) {
+		if (metadata !== undefined) {
+			return "cancelled";
+		}
 		const target = getRecordValue(canonical.files, action.targetPath);
-		return (
-			metadata === undefined &&
-			target !== undefined &&
-			!target.deleted &&
+		if (target === undefined) {
+			return action.type === "delete-remote" ? "deferred" : "cancelled";
+		}
+		return !target.deleted &&
 			(action.baselineSha256 === undefined ||
 				target.sha256 === action.baselineSha256)
-		);
+			? "authorized"
+			: "cancelled";
 	}
-	return metadata?.deleted === true;
+	return metadata?.deleted === true ? "authorized" : "cancelled";
 }
 
 /**

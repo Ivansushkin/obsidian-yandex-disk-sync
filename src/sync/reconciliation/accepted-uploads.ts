@@ -1,3 +1,4 @@
+import { matchesLateUpload } from "../canonical/mutation-rules";
 import { computeSha256 } from "../../utils/hash-utils";
 import { logger, shortenDiagnosticValue } from "../../utils/logger";
 import { joinPath } from "../../utils/path-utils";
@@ -8,18 +9,14 @@ import {
 } from "../../utils/resource-fingerprint";
 import type { CanonicalCommitProof } from "../canonical/transaction";
 import { sameIndexValue } from "../canonical/transaction-rules";
-import type { YandexResource } from "../../types";
+import type { SyncIndex, YandexResource } from "../../types";
 import * as fileOperations from "../files/operations";
 import { createConfirmedBaseline } from "../local/baseline-rules";
-import {
-	saveMoveCompletionBestEffort,
-	saveRemoteIndexBestEffort,
-} from "./commits";
+import { saveMoveCompletionBestEffort } from "./commits";
 import {
 	assertRetainedConflictCopy,
-	preserveLocalConflictCopy,
+	retainConflictVersion,
 	readVerifiedRemoteVersion,
-	uploadCausalConflictCopy,
 } from "./conflict-settlement";
 import type { Dependencies as ReconciliationDependencies } from "./context";
 export type Dependencies = Pick<
@@ -39,7 +36,7 @@ export type Dependencies = Pick<
 	| "yandexClient"
 >;
 
-/** Repair only a missing physical object after its put won the canonical merge. A changed existing object is left for causal reconciliation. */
+/** Repair a published version only while the winner and any selected late write are still current. */
 export async function repairMissingAcceptedUploads(
 	deps: Dependencies,
 	items: Array<
@@ -51,6 +48,7 @@ export async function repairMissingAcceptedUploads(
 	>,
 	commitProof?: CanonicalCommitProof,
 	validationToken = deps.realtimeGuardValidationToken,
+	late?: { index: SyncIndex; hashes: ReadonlyMap<string, string> },
 ): Promise<void> {
 	if (items.length === 0) {
 		return;
@@ -124,6 +122,26 @@ export async function repairMissingAcceptedUploads(
 		for (const path of paths) {
 			assertCurrent();
 			let accepted = canonical.files[path];
+			if (
+				late &&
+				(canonical.epoch !== late.index.epoch ||
+					!sameIndexValue(accepted, late.index.files[path]) ||
+					!canonical.uploadIntents?.some(
+						(item) =>
+							item.path === path &&
+							!deps.indexManager.canRetireUpload?.(
+								canonical.epoch,
+								item,
+							) &&
+							matchesLateUpload(
+								item,
+								accepted,
+								late.hashes.get(path),
+							),
+					))
+			) {
+				throw new Error("Late upload selection changed");
+			}
 			if (!accepted || accepted.deleted) {
 				continue;
 			}
@@ -143,11 +161,16 @@ export async function repairMissingAcceptedUploads(
 				continue;
 			}
 			let snapshot = snapshots.get(path);
-			if (!snapshot && deps.vaultAdapter.fileExists(path)) {
+			if (!snapshot && (await deps.vaultAdapter.fileExists(path))) {
 				const content = await deps.vaultAdapter.readFile(path);
 				snapshot = { content, sha256: await computeSha256(content) };
 			}
 			if (!snapshot || snapshot.sha256 !== accepted.sha256) {
+				if (late) {
+					throw new Error(
+						"Published version is no longer available locally",
+					);
+				}
 				continue;
 			}
 			const freshCanonical = await deps.indexManager.readCanonicalIndex();
@@ -189,6 +212,9 @@ export async function repairMissingAcceptedUploads(
 				}
 			}
 			accepted = currentlyAuthorized;
+			if (late && !physical) {
+				throw new Error("Late upload disappeared before repair");
+			}
 			if (physical) {
 				const verified = await readVerifiedRemoteVersion(deps, path);
 				assertCurrent();
@@ -199,21 +225,23 @@ export async function repairMissingAcceptedUploads(
 				const remoteContent = verified.snapshot.content;
 				const remoteSha256 = verified.sha256;
 				if (remoteSha256 !== accepted.sha256) {
-					const conflictPath = await preserveLocalConflictCopy(
+					if (
+						late &&
+						(remoteSha256 !== late.hashes.get(path) ||
+							!sameIndexValue(
+								verified.canonical.files[path],
+								accepted,
+							))
+					) {
+						throw new Error("Late upload changed before repair");
+					}
+					const conflictPath = await retainConflictVersion(
 						deps,
 						path,
 						remoteContent,
+						remoteSha256,
+						canonical.epoch,
 					);
-					await uploadCausalConflictCopy(
-						deps,
-						conflictPath,
-						remoteContent,
-					);
-					if (!(await saveRemoteIndexBestEffort(deps))) {
-						throw new Error(
-							"Physical repair conflict copy was not committed",
-						);
-					}
 					retainedCopy = { path: conflictPath, sha256: remoteSha256 };
 				} else {
 					const remoteFingerprint =
@@ -283,6 +311,15 @@ export async function repairMissingAcceptedUploads(
 					);
 				}
 			};
+			if (physical) {
+				await deps.indexManager.reserveUploads?.([
+					{
+						path,
+						sha256: snapshot.sha256,
+						seq: accepted.mutationSeq ?? 0,
+					},
+				]);
+			}
 			const uploaded = await fileOperations.materializeUploadedFile(
 				deps.fileOperations,
 				path,
@@ -290,6 +327,13 @@ export async function repairMissingAcceptedUploads(
 				false,
 				true,
 				async () => {
+					if (late) {
+						await fileOperations.assertDownloadLocalUnchanged(
+							deps.fileOperations,
+							path,
+							snapshot.sha256,
+						);
+					}
 					await assertAuthority();
 					const actual =
 						await deps.yandexClient.getLogicalResource(remotePath);
@@ -314,6 +358,7 @@ export async function repairMissingAcceptedUploads(
 						assertAuthority,
 						uploadValidationToken,
 					),
+				Boolean(physical),
 			);
 			assertCurrent();
 			deps.indexManager.updateLocalFile(

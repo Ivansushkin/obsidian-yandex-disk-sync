@@ -23,7 +23,7 @@ test("digest-only snapshots preserve exact materialized identities for both sour
 	];
 	for (const entries of [source, []]) {
 		const adapter = {
-			getAllSyncableFiles: () => entries.map(({ path }) => ({ path })),
+			listSyncablePaths: async () => entries.map(({ path }) => path),
 			readFile: async (path: string) =>
 				entries.find((file) => file.path === path)!.content.slice(0),
 		} as unknown as VaultAdapter;

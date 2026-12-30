@@ -1,4 +1,8 @@
 import {
+	matchesLateUpload,
+	getPublishedFolderDeletion,
+} from "../canonical/mutation-rules";
+import {
 	collectReplayedDeletions,
 	planFullRecreations,
 	prepareRecreationVersions,
@@ -9,6 +13,7 @@ import {
 import { receiveEncryptionReplacement } from "./encryption-adoption";
 import { YandexDiskClient } from "../../api/yandex-client";
 import { t } from "../../i18n";
+import { LocalFileChangedError } from "../../api/vault-adapter";
 import type {
 	FileMetadata,
 	PendingMutation,
@@ -20,7 +25,10 @@ import type {
 	YandexDiskSyncSettings,
 } from "../../types";
 import { logger, shortenDiagnosticValue } from "../../utils/logger";
+import { isInUnavailableDirectory } from "../../utils/path-utils";
+import { getRecordValue } from "../../utils/record-utils";
 import {
+	sameLogicalState,
 	isPublishedRemoteVersion,
 	PendingPutLookup,
 } from "../local/baseline-rules";
@@ -98,6 +106,7 @@ async function prepareFullConflictPredecessors(
 	deps: Pick<Dependencies, "indexManager" | "indexSaveCallback" | "settings">,
 	result: SyncResult,
 	phase: "deletion" | "conflict" | "recreation",
+	replayedFolderIds: ReadonlySet<string>,
 	recreatedPaths?: ReadonlyMap<string, FullRecreation>,
 ): Promise<boolean> {
 	const index = deps.indexManager;
@@ -107,17 +116,7 @@ async function prepareFullConflictPredecessors(
 		.getPendingMutations()
 		.filter(({ seq }) => seq > applied)
 		.sort((left, right) => left.seq - right.seq);
-	const latestFolderDelete = new Map<string, number>();
-	const pendingBySeq = new Map<number, PendingMutation>();
-	for (const mutation of pending) {
-		pendingBySeq.set(mutation.seq, mutation);
-		if (mutation.type === "delete-folder") {
-			latestFolderDelete.set(
-				mutation.path.replace(/\/+$/, ""),
-				mutation.seq,
-			);
-		}
-	}
+	const pendingBySeq = new Map(pending.map((m) => [m.seq, m]));
 	let expected = applied + 1;
 	for (const mutation of pending) {
 		const file = desired.files[mutation.path];
@@ -128,8 +127,6 @@ async function prepareFullConflictPredecessors(
 			mutation.type === "put" &&
 			(matchesReconciledPut(mutation, file) ||
 				(retainedForeign && recreationPlan.put.id === mutation.id));
-		const folderPath = mutation.path.replace(/\/+$/, "");
-		const folder = desired.folderTombstones[folderPath];
 		const recreation = pendingBySeq.get(file?.mutationSeq ?? 0);
 		const restoredAfterDeletion =
 			mutation.type === "delete-file" &&
@@ -150,8 +147,7 @@ async function prepareFullConflictPredecessors(
 				mutation.type === "delete-file" &&
 				recreationPlan.deletions.has(mutation.seq)) ||
 			(mutation.type === "delete-folder" &&
-				folder?.lastModifiedBy === deps.settings.deviceId &&
-				folder.mutationSeq === latestFolderDelete.get(folderPath));
+				replayedFolderIds.has(mutation.id));
 		if (
 			mutation.seq !== expected ||
 			mutation.epoch !== desired.epoch ||
@@ -201,7 +197,7 @@ export function settleFullSyncPendingPuts(
 			matchingPuts++;
 			continue;
 		}
-		if (deps.indexManager.replacePendingPutWithNoop(mutation.id)) {
+		if (deps.indexManager.replacePendingFileMutationWithNoop(mutation.id)) {
 			noopPuts++;
 		}
 	}
@@ -353,11 +349,24 @@ export async function reconcileFullSync(
 	if (!admission) {
 		return;
 	}
+	// Only an ordinary merge with no causal replay may commit independent siblings.
+	const unavailable =
+		!admission.hadPendingCausalWork &&
+		!adoption.adoptionSnapshot &&
+		!deps.indexManager.getRemoteIndex().maintenance &&
+		!options?.requireStableCanonical &&
+		!options?.skipEncryptionGuard &&
+		!options?.skipMaintenanceGuard &&
+		options?.trigger !== "maintenance"
+			? new Map<string, unknown>()
+			: undefined;
 	const plan = await scanFullReconciliation(
 		deps,
 		adoption,
 		admission,
 		startTime,
+		unavailable,
+		result,
 	);
 	deps.canonicalReadSession?.assertCurrent();
 	await applyFullReconciliation(
@@ -367,15 +376,24 @@ export async function reconcileFullSync(
 		plan,
 		admission.hadPendingCausalWork,
 		admission.replayedExactDeletions,
+		admission.replayedFolderIds,
 		validationToken,
 	);
+	// Do not finalize watcher events or advance the observed revision on a partial scan.
+	for (const [path, error] of unavailable ?? []) {
+		result.errors.push(
+			createSyncError(error, path, "none", "scanning-local"),
+		);
+	}
 	deps.canonicalReadSession?.assertCurrent();
 }
 
 interface FullAdmission {
+	adoptionFiles?: Map<string, FileMetadata>;
 	adoptionDecision: "accept" | "preserve" | null;
 	hadPendingCausalWork: boolean;
 	replayedFolderChildren: ReadonlySet<string> | undefined;
+	replayedFolderIds: ReadonlySet<string>;
 	replayedExactDeletions: ReadonlyMap<string, ReplayedExactDeletion>;
 }
 
@@ -426,7 +444,11 @@ async function loadFullCanonical(
 			Object.values(initialCanonical.moves).some(
 				(move) =>
 					move.pending &&
-					!reconcilePhysicalRecovery.isVaultTrashMove(move),
+					!reconcilePhysicalRecovery.isVaultTrashMove(move) &&
+					reconcilePhysicalRecovery.classifyMoveSelection(
+						deps.syncReconciliation,
+						move,
+					) !== "neither",
 			)
 		) {
 			throw new Error(
@@ -450,7 +472,8 @@ async function prepareFullReconciliation(
 	result: SyncResult,
 ): Promise<FullAdmission | null> {
 	const localStateBeforeAdoption = deps.indexManager.getLocalIndex();
-	const canonicalEpoch = deps.indexManager.getRemoteIndex().epoch;
+	const canonical = deps.indexManager.getRemoteIndex();
+	const canonicalEpoch = canonical.epoch;
 	const replacesObservedEpoch =
 		localStateBeforeAdoption.observedEpoch !== null &&
 		localStateBeforeAdoption.observedEpoch !== canonicalEpoch;
@@ -458,34 +481,75 @@ async function prepareFullReconciliation(
 		localStateBeforeAdoption.observedEpoch === null &&
 		Object.keys(localStateBeforeAdoption.files).length > 0;
 	let adoptionDecision: "accept" | "preserve" | null = null;
+	let adoptionFiles: Map<string, FileMetadata> | undefined;
+	// Replan interrupted reception from fresh trees. A completed local removal is not an offline delete.
+	for (const action of deps.indexManager.getPendingPhysicalActions()) {
+		if (
+			action.type !== "delete-local" ||
+			action.origin !== "force-reset" ||
+			action.epoch === localStateBeforeAdoption.observedEpoch
+		) {
+			continue;
+		}
+		const adapter = deps.fileOperations.vaultAdapter;
+		if (
+			adapter.shouldSync(action.path) &&
+			!(await adapter.fileExists(action.path)) &&
+			!(await adapter.folderExists(action.path))
+		) {
+			deps.indexManager.removeFromLocalIndex(action.path);
+		}
+		deps.indexManager.completePhysicalAction(action.id);
+	}
 	if (replacesObservedEpoch) {
-		const actual = await deps.indexManager.buildLocalIndex();
 		const baseline = localStateBeforeAdoption.files;
-		const offlineChanges =
+		const needsDecision = (actual: Map<string, FileMetadata>) =>
 			deps.indexManager.getPendingMutations().length > 0 ||
 			deps.indexManager.getPendingPhysicalActions().length > 0 ||
 			[...new Set([...actual.keys(), ...Object.keys(baseline)])].some(
-				(path) =>
-					(actual.get(path)?.sha256 ?? null) !==
-					(baseline[path]?.deleted
-						? null
-						: (baseline[path]?.sha256 ?? null)),
+				(path) => {
+					if (!deps.fileOperations.vaultAdapter.shouldSync(path)) {
+						return false;
+					}
+					const local = actual.get(path);
+					return (
+						!sameLogicalState(
+							local,
+							getRecordValue(baseline, path),
+						) &&
+						(!local ||
+							!sameLogicalState(
+								local,
+								getRecordValue(canonical.files, path),
+							))
+					);
+				},
 			);
+		const offlineChanges = needsDecision(
+			await deps.indexManager.buildLocalIndex(),
+		);
 		if (offlineChanges) {
 			adoptionDecision =
 				options?.epochAdoption?.epoch === canonicalEpoch
 					? options.epochAdoption.decision
 					: ((await deps.decideEpochAdoption?.(canonicalEpoch)) ??
 						null);
-			if (!adoptionDecision) {
-				result.errors.push({
-					path: "",
-					operation: "none",
-					code: "epoch-decision-required",
-					message: t("force.epoch_description"),
-				});
-				return null;
-			}
+		}
+		// Use the rechecked snapshot for planning. Do not replay old work before admission.
+		if (!offlineChanges || adoptionDecision) {
+			adoptionFiles = await deps.indexManager.buildLocalIndex();
+		}
+		if (
+			!adoptionDecision &&
+			(!adoptionFiles || needsDecision(adoptionFiles))
+		) {
+			result.errors.push({
+				path: "",
+				operation: "none",
+				code: "epoch-decision-required",
+				message: t("force.epoch_description"),
+			});
+			return null;
 		}
 	}
 	if (replacesObservedEpoch || migratesLegacyBaseline) {
@@ -532,7 +596,11 @@ async function prepareFullReconciliation(
 	fileOperations.assertPortableLocalTree(
 		deps.fileOperations,
 		Object.entries(deps.indexManager.getRemoteIndex().files)
-			.filter(([, metadata]) => !metadata.deleted)
+			.filter(
+				([path, metadata]) =>
+					!metadata.deleted &&
+					deps.fileOperations.vaultAdapter.shouldSync(path),
+			)
 			.map(([path]) => path),
 	);
 	if (
@@ -547,6 +615,9 @@ async function prepareFullReconciliation(
 		result,
 		true,
 	);
+	if (result.errors.length > 0) {
+		return null;
+	}
 	await reconcilePhysicalRecovery.resumePendingPhysicalActions(
 		deps.syncReconciliation,
 		result,
@@ -556,9 +627,11 @@ async function prepareFullReconciliation(
 	}
 
 	return {
+		adoptionFiles,
 		adoptionDecision,
 		hadPendingCausalWork,
 		replayedFolderChildren: replay?.replayedFolderChildren,
+		replayedFolderIds: replay?.replayedFolderIds ?? new Set(),
 		replayedExactDeletions,
 	};
 }
@@ -567,19 +640,24 @@ async function prepareFullReconciliation(
 async function scanFullReconciliation(
 	deps: Dependencies,
 	adoption: FullSyncContext,
-	{
+	admission: FullAdmission,
+	startTime: number,
+	unavailable: Map<string, unknown> | undefined,
+	result: SyncResult,
+	allowRepair = true,
+): Promise<FullPlan> {
+	const {
+		adoptionFiles,
 		adoptionDecision,
 		hadPendingCausalWork,
 		replayedFolderChildren,
-	}: FullAdmission,
-	startTime: number,
-): Promise<FullPlan> {
+	} = admission;
 	// 3. Build local index
 	deps.setSyncPhase("scanning-local");
 	const directoryPages = new Map<string, number>();
 	const scanStartedAt = Date.now();
 	const scans = await Promise.allSettled([
-		deps.indexManager.buildLocalIndex(),
+		adoptionFiles ?? deps.indexManager.buildLocalIndex(unavailable),
 		deps.indexManager.getRemoteFiles(directoryPages, {
 			projectSyncInventory: true,
 		}),
@@ -592,6 +670,13 @@ async function scanFullReconciliation(
 	}
 	const localFiles = scans[0].value;
 	const remoteFiles = scans[1].value;
+	if (unavailable?.size) {
+		for (const path of remoteFiles.keys()) {
+			if (isInUnavailableDirectory(path, unavailable)) {
+				remoteFiles.delete(path);
+			}
+		}
+	}
 	const listedFiles = new Map(remoteFiles);
 	logger.info("Full scan observations completed", {
 		durationMs: Date.now() - scanStartedAt,
@@ -608,6 +693,124 @@ async function scanFullReconciliation(
 		...localFiles.keys(),
 		...remoteFiles.keys(),
 	]);
+	const published = deps.indexManager.getRemoteIndex();
+	const localSuccessors = new Set<string>();
+	if (published.uploadIntents && !published.maintenance) {
+		const late = new Map<string, string>();
+		for (const attempt of published.uploadIntents) {
+			const { path } = attempt;
+			const current = published.files[path];
+			const sha256 = remoteFiles.get(path)?.sha256;
+			if (
+				!current ||
+				!sha256 ||
+				!hashVerifiedPaths.has(path) ||
+				deps.indexManager.canRetireUpload?.(published.epoch, attempt) ||
+				!matchesLateUpload(attempt, current, sha256)
+			) {
+				continue;
+			}
+			const local = localFiles.get(path);
+			if (
+				local &&
+				local.sha256 !== current.sha256 &&
+				local.sha256 !== sha256 &&
+				!adoption.adoptionSnapshot &&
+				deps.indexManager.getLocalIndex().files[path]?.sha256 ===
+					current.sha256
+			) {
+				localSuccessors.add(path);
+				continue;
+			}
+			if (
+				!allowRepair ||
+				adoption.adoptionSnapshot ||
+				local?.sha256 !== current.sha256
+			) {
+				const error = new Error(
+					"Waiting for a device with the published file to reconcile a late upload",
+				);
+				if (!unavailable) {
+					throw error;
+				}
+				unavailable.set(path, error);
+				localFiles.delete(path);
+				remoteFiles.delete(path);
+				continue;
+			}
+			late.set(path, sha256);
+		}
+		// If a realtime window stopped before dispatch, publication of a conflict
+		// must not skip its FIFO. Recapture only puts still present in this scan.
+		if ((late.size || localSuccessors.size) && hadPendingCausalWork) {
+			const pending = deps.indexManager.getPendingMutations();
+			if (
+				pending.length &&
+				pending.every(
+					(item) =>
+						item.type === "noop" ||
+						(item.type === "put" &&
+							!!item.sha256 &&
+							localFiles.get(item.path)?.sha256 === item.sha256 &&
+							(item.baselineSha256 ?? null) ===
+								(published.files[item.path]?.sha256 ?? null)),
+				)
+			) {
+				settleFullSyncPendingPuts(deps);
+				deps.indexManager.stagePendingMutations();
+			}
+		}
+		if (late.size) {
+			await reconcileAcceptedUploads.repairMissingAcceptedUploads(
+				deps.syncReconciliation,
+				[...late.keys()],
+				undefined,
+				undefined,
+				{ index: published, hashes: late },
+			);
+			result.conflicts += late.size;
+			// Include the retained versions in this scan. Never repair recursively.
+			return scanFullReconciliation(
+				deps,
+				adoption,
+				admission,
+				startTime,
+				unavailable,
+				result,
+				false,
+			);
+		}
+		// The local edit descends from the published winner. Keep the late bytes
+		// before allowing that edit through the regular full upload path.
+		for (const path of localSuccessors) {
+			const remote =
+				await reconcileConflictSettlement.readVerifiedRemoteVersion(
+					deps.syncReconciliation,
+					path,
+					{ remoteMeta: listedFiles.get(path) },
+				);
+			if (
+				remote.canonical.epoch !== published.epoch ||
+				!sameIndexValue(
+					remote.canonical.files[path],
+					published.files[path],
+				) ||
+				remote.sha256 !== remoteFiles.get(path)?.sha256
+			) {
+				throw new RemoteIndexConcurrentModificationError(
+					"Late write changed before preserving a newer edit",
+				);
+			}
+			await reconcileConflictSettlement.retainConflictVersion(
+				deps.syncReconciliation,
+				path,
+				remote.snapshot.content,
+				remote.sha256,
+				published.epoch,
+			);
+			result.conflicts++;
+		}
+	}
 	if (
 		reconcilePhysicalRecovery.reconcileCompletedPhysicalActions(
 			deps.syncReconciliation,
@@ -643,22 +846,24 @@ async function scanFullReconciliation(
 				deps.indexManager.getPendingLocalDeletePaths(),
 				replayedFolderChildren,
 				hashVerifiedPaths,
+				localIndex.unverifiedHiddenPaths,
 			);
-	operations = operations.filter((operation) =>
-		deps.syncReconciliation.vaultAdapter.shouldSync(operation.path),
+	operations = operations.filter(
+		(operation) =>
+			!isInUnavailableDirectory(operation.path, unavailable) &&
+			deps.syncReconciliation.vaultAdapter.shouldSync(operation.path),
 	);
-	// Absence from the Vault snapshot does not prove a Force-written raw file was deleted.
-	const retainedLocalPaths = new Set<string>();
+	// A late creation invalidates the plan. Never acknowledge a skipped replacement.
 	for (const { action, path } of operations) {
 		if (
 			action === "delete_remote" &&
 			!localFiles.has(path) &&
 			(await deps.fileOperations.vaultAdapter.vault.adapter.stat(path))
 		) {
-			retainedLocalPaths.add(path);
+			throw new LocalFileChangedError();
 		}
 	}
-	operations = operations.filter(({ path }) => !retainedLocalPaths.has(path));
+
 	const verifiedUploadPredecessors = adoption.adoptionSnapshot
 		? new Map<string, PendingMutation>()
 		: reconcileBaselines.findVerifiedUploadPredecessors(
@@ -666,9 +871,11 @@ async function scanFullReconciliation(
 				operations,
 				hashVerifiedPaths,
 			);
-	if (verifiedUploadPredecessors.size > 0) {
+	if (verifiedUploadPredecessors.size > 0 || localSuccessors.size > 0) {
 		operations = operations.map((operation) =>
-			verifiedUploadPredecessors.has(operation.path)
+			verifiedUploadPredecessors.has(operation.path) ||
+			(localSuccessors.has(operation.path) &&
+				operation.action === "conflict")
 				? {
 						...operation,
 						action: "upload",
@@ -682,7 +889,8 @@ async function scanFullReconciliation(
 		!hadPendingCausalWork &&
 		!remoteIndex.maintenance
 	) {
-		operations = operations.filter((operation) => {
+		const remaining: SyncOperation[] = [];
+		for (const operation of operations) {
 			const { path } = operation;
 			if (
 				operation.action !== "delete_local" ||
@@ -690,19 +898,20 @@ async function scanFullReconciliation(
 				localFiles.has(path) ||
 				remoteFiles.has(path)
 			) {
-				return true;
+				remaining.push(operation);
+				continue;
 			}
 			if (
-				deps.fileOperations.vaultAdapter.fileExists(path) ||
-				deps.fileOperations.vaultAdapter.folderExists(path)
+				(await deps.fileOperations.vaultAdapter.fileExists(path)) ||
+				(await deps.fileOperations.vaultAdapter.folderExists(path))
 			) {
 				throw new Error(
 					"Local object exists outside the scanned snapshot; reconciliation required",
 				);
 			}
 			// Absence already matches the tombstone; there is no physical work to stage.
-			return false;
-		});
+		}
+		operations = remaining;
 	}
 	for (const operation of operations) {
 		if (operation.action !== "conflict") {
@@ -740,7 +949,13 @@ async function scanFullReconciliation(
 			const published =
 				listed && isPublishedRemoteVersion(listed, canonical);
 			const parent = operation.folderTombstonePath;
-			const folder = parent && remoteIndex.folderTombstones[parent];
+			const folder =
+				parent &&
+				getPublishedFolderDeletion(
+					operation.path,
+					canonical,
+					remoteIndex.folderTombstones,
+				);
 			return {
 				...operation,
 				folderSurvivor:
@@ -811,6 +1026,7 @@ async function applyFullReconciliation(
 	}: FullPlan,
 	hadPendingCausalWork: boolean,
 	replayedExactDeletions: ReadonlyMap<string, ReplayedExactDeletion>,
+	replayedFolderIds: ReadonlySet<string>,
 	validationToken?: string,
 ): Promise<void> {
 	// 6. Preflight: Create all necessary folders
@@ -866,6 +1082,9 @@ async function applyFullReconciliation(
 		uploads,
 		fullUploadMutations,
 		replayedExactDeletions,
+	);
+	await deps.indexManager.reserveUploads?.(
+		fullUploadMutations.filter((item) => !recreations.has(item.path)),
 	);
 	let indexCommittedBeforeConflicts = false;
 
@@ -925,6 +1144,7 @@ async function applyFullReconciliation(
 				deps,
 				result,
 				"recreation",
+				replayedFolderIds,
 				recreations,
 			))
 		) {
@@ -950,7 +1170,12 @@ async function applyFullReconciliation(
 		// Publishing deletion intents also confirms the pending queue.
 		if (
 			conflicts.length > 0 &&
-			!(await prepareFullConflictPredecessors(deps, result, "deletion"))
+			!(await prepareFullConflictPredecessors(
+				deps,
+				result,
+				"deletion",
+				replayedFolderIds,
+			))
 		) {
 			return;
 		}
@@ -1019,7 +1244,12 @@ async function applyFullReconciliation(
 
 	if (conflicts.length > 0) {
 		if (
-			!(await prepareFullConflictPredecessors(deps, result, "conflict"))
+			!(await prepareFullConflictPredecessors(
+				deps,
+				result,
+				"conflict",
+				replayedFolderIds,
+			))
 		) {
 			return;
 		}
@@ -1101,7 +1331,8 @@ async function commitFullReconciliation(
 		? deps.indexManager.hasPendingCanonicalChanges() ||
 			tombstonesRemoved ||
 			hasConflicts
-		: verifiedMetadataChanged ||
+		: deps.indexManager.hasUploadRetirements?.() ||
+			verifiedMetadataChanged ||
 			hadOperations ||
 			mtimeStamped ||
 			tombstonesRemoved ||

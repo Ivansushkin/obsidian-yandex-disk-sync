@@ -1,10 +1,18 @@
+import {
+	hasHiddenSegment,
+	isExplicitHiddenPattern,
+	normalizePath,
+} from "./utils/path-utils";
 import { normalizeAuthentication } from "./auth/authentication-state";
 import {
 	validateEncryptionReplacement,
 	validateLocalReplacementReceive,
 	isReplacementPath,
 } from "./crypto/replacement";
-import { validateCurrentIndexShape } from "./sync/canonical/schema";
+import {
+	validateCurrentIndexShape,
+	validateUploadIntents,
+} from "./sync/canonical/schema";
 import { createEmptyIndex } from "./types";
 import {
 	assertForceRecovery,
@@ -37,6 +45,7 @@ interface PersistedPluginData {
 	settings?: Partial<YandexDiskSyncSettings>;
 	localState?: unknown;
 	pendingMutations?: unknown;
+	pendingUploads?: unknown;
 	pendingPhysicalActions?: unknown;
 	pendingWatcherEvents?: unknown;
 	encryptionTransition?: LocalEncryptionTransition | null;
@@ -75,6 +84,122 @@ export function loadPluginData<T extends PersistedPluginData>(
 	return loadPluginDataWithSource(data).data;
 }
 
+/** Resolve the local selection before the initial save and before any watcher or full scan. */
+export function initialHiddenPatternMode(
+	settings: YandexDiskSyncSettings,
+	configDir: string,
+	recovering: boolean,
+): YandexDiskSyncSettings["hiddenPatternMode"] {
+	if (
+		settings.syncPatterns.some((pattern) =>
+			isExplicitHiddenPattern(pattern, configDir),
+		)
+	) {
+		return "pending";
+	}
+	return recovering ? "legacy" : "explicit";
+}
+
+/** A previous opt-in covered one profile, not all dotfiles. Never infer consent. */
+function migrateHiddenSelection(data: PersistedPluginData): void {
+	const settings = data.settings as Partial<YandexDiskSyncSettings> & {
+		syncDotObsidian?: boolean;
+	};
+	if (
+		settings.hiddenPatternMode !== undefined &&
+		!["explicit", "pending", "legacy"].includes(settings.hiddenPatternMode)
+	) {
+		throw new UnsupportedHistoricalDataError("Invalid hidden pattern mode");
+	}
+	if (settings.syncHiddenFiles !== undefined) {
+		if (
+			typeof settings.syncHiddenFiles !== "boolean" ||
+			(settings.hiddenSyncPromptPending !== undefined &&
+				typeof settings.hiddenSyncPromptPending !== "boolean")
+		) {
+			throw new UnsupportedHistoricalDataError(
+				"Invalid hidden sync setting",
+			);
+		}
+		return;
+	}
+	const { syncDotObsidian, ...rest } = settings;
+	data.settings = {
+		...rest,
+		syncHiddenFiles: false,
+		hiddenSyncPromptPending: syncDotObsidian === true,
+	};
+	// Previous builds could acknowledge excluded canonical entries without observing their bytes.
+	const state = data.localState as LocalSyncState | null;
+	if (state?.files) {
+		const pending = new Set<string>();
+		for (const items of [
+			data.pendingMutations,
+			data.pendingPhysicalActions,
+			data.pendingWatcherEvents,
+		]) {
+			if (!Array.isArray(items)) {
+				continue;
+			}
+			for (const item of items as unknown[]) {
+				if (isRecord(item)) {
+					for (const path of [item.path, item.targetPath]) {
+						if (typeof path === "string") {
+							pending.add(path);
+						}
+					}
+				}
+			}
+		}
+		const unverifiedHiddenPaths = createSafeRecord<string | null>();
+		const files = protectRecord({ ...state.files });
+		const bound =
+			state.observedEpoch &&
+			state.remoteScope &&
+			state.deviceId &&
+			state.deviceId === settings.deviceId;
+		for (const path of Object.keys(state.files)) {
+			if (!hasHiddenSegment(path) || pending.has(path)) {
+				continue;
+			}
+			const file = state.files[path];
+			const hash =
+				file?.path === path &&
+				!file.deleted &&
+				typeof file.sha256 === "string" &&
+				/^[a-f0-9]{64}$/.test(file.sha256)
+					? file.sha256
+					: null;
+			// Only this installation's own published PUT or completed Force proves a prior local file.
+			const seq = file?.mutationSeq;
+			const publishedHere =
+				bound &&
+				file &&
+				hash &&
+				file.lastModifiedBy === state.deviceId &&
+				file.changedRevision !== undefined &&
+				file.changedRevision > 0 &&
+				file.changedRevision <= state.observedRevision &&
+				(seq === 0
+					? file.baseRevision === 0 && file.changedRevision === 1
+					: seq !== undefined &&
+						seq > 0 &&
+						seq < state.nextMutationSeq);
+			setRecordValue(
+				unverifiedHiddenPaths,
+				path,
+				publishedHere ? null : hash,
+			);
+			if (!publishedHere) {
+				delete files[path];
+			}
+		}
+		if (Object.keys(unverifiedHiddenPaths).length) {
+			data.localState = { ...state, unverifiedHiddenPaths, files };
+		}
+	}
+}
+
 /** Convert recognized stable data while reporting its source format. */
 export function loadPluginDataWithSource<T extends PersistedPluginData>(
 	data: T | null | undefined,
@@ -108,13 +233,21 @@ export function loadPluginDataWithSource<T extends PersistedPluginData>(
 				"Current Force recovery is invalid",
 			);
 		}
-		if (isRecord(data.localState) && !("remoteScope" in data.localState)) {
+		if (
+			isRecord(data.localState) &&
+			(!("remoteScope" in data.localState) ||
+				Array.isArray(data.localState.unverifiedHiddenPaths))
+		) {
 			data = {
 				...data,
-				localState: { ...data.localState, remoteScope: null },
+				localState: { remoteScope: null, ...data.localState },
 			};
 		}
 		const expectedKeys = new Set(CURRENT_PLUGIN_DATA_KEYS);
+		if ("pendingUploads" in data) {
+			expectedKeys.add("pendingUploads");
+			assertPendingUploads(data.pendingUploads, data.settings?.deviceId);
+		}
 		if (!("lastSyncStats" in data)) {
 			expectedKeys.delete("lastSyncStats");
 		}
@@ -122,6 +255,7 @@ export function loadPluginDataWithSource<T extends PersistedPluginData>(
 		assertCurrentEncryptionState(data);
 		const current = { ...data };
 		delete current.lastSyncStats;
+		migrateHiddenSelection(current);
 		return {
 			source: "current",
 			data: current as T & { format: typeof PLUGIN_DATA_FORMAT },
@@ -148,6 +282,7 @@ export function loadPluginDataWithSource<T extends PersistedPluginData>(
 		encryptionTransition: null,
 		forceRecovery: null,
 	} as T & { format: typeof PLUGIN_DATA_FORMAT };
+	migrateHiddenSelection(converted);
 	return {
 		source: "stable-1x",
 		data: converted,
@@ -253,6 +388,12 @@ function assertCurrentEncryptionState(data: PersistedPluginData): void {
 			data.localState,
 			new Set([
 				"remoteScope",
+				...("uploadRetirements" in data.localState
+					? ["uploadRetirements"]
+					: []),
+				...(data.localState.unverifiedHiddenPaths === undefined
+					? []
+					: ["unverifiedHiddenPaths"]),
 				...(data.localState.replacementReceive === undefined
 					? []
 					: ["replacementReceive"]),
@@ -266,6 +407,33 @@ function assertCurrentEncryptionState(data: PersistedPluginData): void {
 			]),
 			"current local state",
 		);
+		const names = data.localState.unverifiedHiddenPaths;
+		if (
+			Array.isArray(names) &&
+			names.every(
+				(path: unknown) =>
+					typeof path === "string" && hasHiddenSegment(path),
+			)
+		) {
+			// Older candidates retained names only. Do not invent a hash for them.
+			data.localState.unverifiedHiddenPaths = Object.fromEntries(
+				names.map((path) => [path, null]),
+			);
+		} else if (
+			names !== undefined &&
+			(!isRecord(names) ||
+				!Object.entries(names).every(
+					([path, hash]) =>
+						hasHiddenSegment(path) &&
+						(hash === null ||
+							(typeof hash === "string" &&
+								/^[a-f0-9]{64}$/.test(hash))),
+				))
+		) {
+			throw new UnsupportedHistoricalDataError(
+				"Invalid hidden migration history",
+			);
+		}
 		if (data.localState.replacementReceive !== undefined) {
 			validateLocalReplacementReceive(data.localState.replacementReceive);
 		}
@@ -300,6 +468,13 @@ function assertCurrentEncryptionState(data: PersistedPluginData): void {
 					"Invalid storage binding",
 				);
 			}
+		}
+		if ("uploadRetirements" in data.localState) {
+			assertUploadRetirements(
+				data.localState,
+				settings.deviceId,
+				data.pendingUploads,
+			);
 		}
 		protectRecord(data.localState.folderTombstones);
 	}
@@ -608,4 +783,177 @@ function assertExactKeys(
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+/** Only this installation's exact, inactive reservations can authorize cleanup. */
+function assertUploadRetirements(
+	state: Record<string, unknown>,
+	deviceId: unknown,
+	pending: unknown,
+): void {
+	const invalid = () =>
+		new UnsupportedHistoricalDataError("Invalid upload retirements");
+	const group = state.uploadRetirements;
+	if (
+		!isRecord(group) ||
+		!isRecord(state.remoteScope) ||
+		group.remotePath !== state.remoteScope.remotePath ||
+		group.rootResourceId !== state.remoteScope.rootResourceId ||
+		typeof group.epoch !== "string" ||
+		!group.epoch ||
+		group.epoch !== state.observedEpoch ||
+		state.deviceId !== deviceId
+	) {
+		throw invalid();
+	}
+	assertExactKeys(
+		group,
+		new Set(["remotePath", "rootResourceId", "epoch", "entries"]),
+		"upload retirements",
+	);
+	if (!Array.isArray(group.entries)) {
+		throw invalid();
+	}
+	// The local completion flag has no place in a canonical upload intent.
+	const entries: unknown = group.entries.map((entry: unknown) => {
+		if (!isRecord(entry) || !("written" in entry)) {
+			return entry;
+		}
+		const { written, ...intent } = entry;
+		if (written !== true) {
+			throw invalid();
+		}
+		return intent;
+	});
+	try {
+		validateUploadIntents(entries, Number.MAX_SAFE_INTEGER);
+	} catch {
+		throw invalid();
+	}
+	const active = new Set(
+		Array.isArray(pending)
+			? pending.map((item: { id: string }) => item.id)
+			: [],
+	);
+	if (
+		!entries.length ||
+		entries.some(
+			(item) =>
+				item.deviceId !== deviceId ||
+				item.sha256 === null ||
+				active.has(item.id),
+		)
+	) {
+		throw invalid();
+	}
+}
+
+/** Unknown fields or duplicate targets make dispatch ownership ambiguous. */
+function assertPendingUploads(
+	value: unknown,
+	deviceId: string | undefined,
+): void {
+	const invalid = () =>
+		new UnsupportedHistoricalDataError("Invalid pending upload");
+	if (!Array.isArray(value)) {
+		throw invalid();
+	}
+	const ids = new Set<string>();
+	const operations = new Set<string>();
+	const paths = new Set<string>();
+	const text = (v: unknown): v is string =>
+		typeof v === "string" && v.length > 0;
+	const hash = (v: unknown) => text(v) && /^[a-f0-9]{64}$/.test(v);
+	const path = (v: unknown): v is string =>
+		text(v) &&
+		normalizePath(v) === v &&
+		!v.split("/").some((part) => part === "." || part === "..") &&
+		!v.includes("\0");
+	for (const item of value as unknown[]) {
+		if (!isRecord(item)) {
+			throw invalid();
+		}
+		assertExactKeys(
+			item,
+			new Set([
+				"id",
+				"deviceId",
+				"operationId",
+				"epoch",
+				"remotePath",
+				"rootResourceId",
+				"kind",
+				"path",
+				"rawSha256",
+				...("accepted" in item ? ["accepted"] : []),
+				...("providerOperationId" in item
+					? ["providerOperationId"]
+					: []),
+				"mutation",
+			]),
+			"pending upload",
+		);
+		if (
+			!text(item.id) ||
+			!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(item.id) ||
+			ids.has(item.id) ||
+			!text(deviceId) ||
+			item.deviceId !== deviceId ||
+			!text(item.operationId) ||
+			!(item.epoch === null || text(item.epoch)) ||
+			!path(item.remotePath) ||
+			!text(item.rootResourceId) ||
+			!path(item.path) ||
+			!item.path.startsWith(item.remotePath + "/") ||
+			paths.has(item.path) ||
+			!hash(item.rawSha256) ||
+			("accepted" in item &&
+				(item.accepted !== true || item.kind !== "file")) ||
+			!text(item.kind) ||
+			!["file", "index", "manifest", "archive"].includes(item.kind)
+		) {
+			throw invalid();
+		}
+		if ("providerOperationId" in item) {
+			if (
+				!item.mutation ||
+				!text(item.providerOperationId) ||
+				!/^[-_a-zA-Z0-9]{1,512}$/.test(item.providerOperationId) ||
+				operations.has(item.providerOperationId)
+			) {
+				throw invalid();
+			}
+			operations.add(item.providerOperationId);
+		}
+		ids.add(item.id);
+		paths.add(item.path);
+		const mutation = item.mutation;
+		if (mutation === null) {
+			continue;
+		}
+		if (!isRecord(mutation)) {
+			throw invalid();
+		}
+		assertExactKeys(
+			mutation,
+			new Set(["path", "sha256", "baselineSha256", "size"]),
+			"pending upload mutation",
+		);
+		if (
+			item.kind !== "file" ||
+			!path(mutation.path) ||
+			!hash(mutation.sha256) ||
+			!(
+				mutation.baselineSha256 === null ||
+				hash(mutation.baselineSha256)
+			) ||
+			typeof mutation.size !== "number" ||
+			!Number.isSafeInteger(mutation.size) ||
+			mutation.size < 0 ||
+			!item.operationId.startsWith(deviceId + ":") ||
+			!item.epoch
+		) {
+			throw invalid();
+		}
+	}
 }

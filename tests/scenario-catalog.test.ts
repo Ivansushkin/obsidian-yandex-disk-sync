@@ -120,6 +120,29 @@ test("scenario catalogue rejects unknown evidence and diagnostic-only positive c
 
 test("scenario catalogue reports malformed scenario IDs instead of skipping their rows", async () => {
 	const { validateScenarioCatalog } = await catalogPromise;
+	const row =
+		"| UI-032 | P1 | Switch language | Saved | manual: `TC-I18N-01` |";
+	const manual = "## TC-I18N-01. Language\nПокрывает: `UI-032`.";
+	assert.deepEqual(validateScenarioCatalog(row, [], manual, scripts), []);
+	for (const [bad, issue] of [
+		[row.replace("P1", "P3"), /invalid priority/],
+		[row.replace("Saved", ""), /five columns/],
+		[row.replace("Saved", "Saved | extra"), /five columns/],
+	] as const) {
+		assert.match(
+			validateScenarioCatalog(bad, [], manual, scripts).join(),
+			issue,
+		);
+	}
+	assert.match(
+		validateScenarioCatalog(
+			row,
+			[],
+			manual + "\n" + manual,
+			scripts,
+		).join(),
+		/duplicate manual case/,
+	);
 	assert.match(
 		validateScenarioCatalog(
 			catalog.replace("| AUTH-001 |", "| auth-001 |"),

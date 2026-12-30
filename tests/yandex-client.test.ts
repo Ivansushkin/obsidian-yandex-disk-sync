@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { YandexApiError, YandexDiskClient } from "../src/api/yandex-client";
 import { DEFAULT_SETTINGS, type YandexResource } from "../src/types";
 import { IndexManager } from "../src/sync/canonical/manager";
@@ -152,14 +153,31 @@ test("stable raw reads require unchanged content identity with optional caller o
 });
 
 test("stable raw reads retry stale bytes once without accepting a mismatched body", async () => {
-	for (const [failures, changed] of [
-		[1, false],
-		[2, false],
-		[1, true],
+	for (const [failures, changed, md5Only] of [
+		[1, false, false],
+		[2, false, false],
+		[1, true, false],
+		[1, false, true],
+		[2, false, true],
+		[1, true, true],
 	] as const) {
 		const disk = new MemoryDisk();
 		const current = bytes("current index");
 		disk.files.set("vault/index", current);
+		if (md5Only) {
+			const resource = disk.resource.bind(disk);
+			disk.resource = async (path) => {
+				const metadata = await resource(path);
+				const data = disk.files.get(path);
+				if (metadata && data) {
+					delete metadata.sha256;
+					metadata.md5 = createHash("md5")
+						.update(new Uint8Array(data))
+						.digest("hex");
+				}
+				return metadata;
+			};
+		}
 		let downloads = 0;
 		requestGlobal.__obsidianRequestUrl = async (params) => {
 			const result = await disk.request(params);
@@ -1452,4 +1470,40 @@ test("native activity retains timed out reads and pending writes until actual se
 		await uploading.catch(() => {});
 		delete requestGlobal.__obsidianRequestUrl;
 	}
+});
+
+test("accepted PUT verifies only stable physical bytes and never retries on revoked authority", async () => {
+	const target = "vault/note.md";
+	const disk = new MemoryDisk();
+	const client = createClient({ maxRetries: 3 });
+	client.setRemotePath("vault");
+	let puts = 0;
+	let revoked = false;
+	requestGlobal.__obsidianRequestUrl = async (params) => {
+		const result = await disk.request(params);
+		if (params.method !== "PUT") {
+			return result;
+		}
+		puts++;
+		return Object.defineProperty(response(202), "json", {
+			get() {
+				throw new Error("empty body");
+			},
+		});
+	};
+	const attempt = () =>
+		client.uploadFile(
+			target,
+			bytes("accepted"),
+			true,
+			false,
+			true,
+			undefined,
+			async () => !revoked,
+		);
+	await attempt();
+	assert.deepEqual(disk.files.get(target), bytes("accepted"));
+	revoked = true;
+	await assert.rejects(attempt(), { code: "upload-pending" });
+	assert.equal(puts, 2);
 });

@@ -13,6 +13,7 @@ import {
 	getAncestorDirectories,
 	isVaultTrashPath,
 	shouldSyncFile,
+	shouldTraverseSyncDirectory,
 } from "../../utils/path-utils";
 import { isMobileRetryableFailure } from "../mobile-recovery";
 import {
@@ -96,6 +97,7 @@ export class FileWatcher {
 	private epochReplacementObserved = false;
 	private epochFullSyncRequest: Promise<void> | null = null;
 	private persistPromise: Promise<void> | null = null;
+	private delayedUploadChecks = new Map<string, () => Promise<boolean>>();
 	private dirtyPersistRevision = 0;
 	private savedPersistRevision = 0;
 	private persistFailure: { cause: unknown } | null = null;
@@ -104,17 +106,17 @@ export class FileWatcher {
 		initialReceive: boolean;
 		cutoffEventIds: Set<string>;
 		uploadEventIds: Set<string>;
-		renameCandidateIds: Set<string>;
-		alreadyAppliedRenames: number;
-		supersededRenames: number;
-		unresolvedRenames: number;
+		reconciliationCandidateIds: Set<string>;
+		alreadyAppliedEvents: number;
+		supersededEvents: number;
+		unresolvedEvents: number;
 	} | null = null;
 	private preparedFullBarrier: {
 		sessionId: string;
 		initialReceive: boolean;
 		uploadEventIds: Set<string>;
 		cutoffEventIds: Set<string>;
-		renameCandidateIds: Set<string>;
+		reconciliationCandidateIds: Set<string>;
 		causalChainIds: Set<string>;
 	} | null = null;
 	private pausedEventSignatures: Map<string, string> | null = null;
@@ -127,11 +129,11 @@ export class FileWatcher {
 		observeEpochReplacement: () => {
 			this.epochReplacementObserved = true;
 		},
-		deferRenameToFull: (eventId) => {
+		deferEventToFull: (eventId) => {
 			if (!this.preparedFullBarrier?.cutoffEventIds.has(eventId)) {
 				return false;
 			}
-			this.preparedFullBarrier.renameCandidateIds.add(eventId);
+			this.preparedFullBarrier.reconciliationCandidateIds.add(eventId);
 			return true;
 		},
 	});
@@ -144,6 +146,13 @@ export class FileWatcher {
 		this.app = app;
 		this.syncEngine = syncEngine;
 		this.settings = settings;
+		this.syncEngine.setPendingWatcherPaths?.(() =>
+			this.deferredEvents.flatMap((event) =>
+				event.action === "rename"
+					? [event.path, event.targetPath]
+					: [event.path],
+			),
+		);
 		this.syncEngine.setLocalObservationReader?.((paths) =>
 			this.readLocalObservation(paths),
 		);
@@ -301,7 +310,7 @@ export class FileWatcher {
 		this.persistCallback = callback;
 	}
 
-	/** Request one coalesced full reconciliation after realtime sees a new epoch. */
+	/** Request a full reconciliation for work that realtime cannot safely settle. */
 	setFullSyncRequestCallback(callback: () => void | Promise<void>): void {
 		this.fullSyncRequestCallback = callback;
 	}
@@ -355,7 +364,7 @@ export class FileWatcher {
 				this.syncEngine.isInitialRemoteReceivePending?.() ?? false,
 			uploadEventIds,
 			cutoffEventIds,
-			renameCandidateIds: new Set(),
+			reconciliationCandidateIds: new Set(),
 			causalChainIds,
 		};
 		logger.info("Full sync watcher drain prepared", {
@@ -379,6 +388,7 @@ export class FileWatcher {
 						),
 			);
 			if (destructiveIds.size > 0) {
+				await this.syncEngine.prepareWatcherDrain?.();
 				await this.flushDeferredEvents(destructiveIds);
 			}
 			const unresolved = this.deferredEvents.filter((event) => {
@@ -386,7 +396,7 @@ export class FileWatcher {
 				return id !== null && destructiveIds.has(id);
 			});
 			const reconcilableIds =
-				this.preparedFullBarrier?.renameCandidateIds ??
+				this.preparedFullBarrier?.reconciliationCandidateIds ??
 				new Set<string>();
 			const blocking = unresolved.filter((event) => {
 				const id = this.getEventId(event);
@@ -424,7 +434,7 @@ export class FileWatcher {
 				);
 			}
 			if (reconcilableIds.size > 0) {
-				logger.info("Watcher rename deferred to full reconciliation", {
+				logger.info("Watcher work deferred to full reconciliation", {
 					sessionId: context.sessionId,
 					candidates: reconcilableIds.size,
 				});
@@ -527,7 +537,7 @@ export class FileWatcher {
 				replayIds.add(id);
 				event.epoch = context.epoch;
 				event.baseRevision = context.baseRevision;
-				if (event.action === "upload") {
+				if (event.action === "upload" || event.action === "delete") {
 					event.mutationId = undefined;
 					event.mutationSeq = undefined;
 				}
@@ -617,25 +627,26 @@ export class FileWatcher {
 					? prepared.cutoffEventIds
 					: new Set(),
 			uploadEventIds,
-			renameCandidateIds:
+			reconciliationCandidateIds:
 				prepared?.sessionId === context.sessionId
-					? prepared.renameCandidateIds
+					? prepared.reconciliationCandidateIds
 					: new Set(),
-			alreadyAppliedRenames: 0,
-			supersededRenames: 0,
-			unresolvedRenames: 0,
+			alreadyAppliedEvents: 0,
+			supersededEvents: 0,
+			unresolvedEvents: 0,
 		};
 		logger.info("Full sync watcher barrier captured", {
 			sessionId: context.sessionId,
 			cutoffEvents: prepared?.cutoffEventIds.size ?? 0,
 			capturedUploads: uploadEventIds.size,
-			renameCandidates: this.fullSyncBarrier.renameCandidateIds.size,
+			reconciliationCandidates:
+				this.fullSyncBarrier.reconciliationCandidateIds.size,
 			pendingWatcherEvents: this.deferredEvents.length,
 		});
 	}
 
 	/**
-	 * Settle missing-target rename candidates from the logical state selected by
+	 * Settle deferred renames and folder deletes from the logical state selected by
 	 * full reconciliation before the observed revision can advance.
 	 */
 	async settleAfterReconciliation(
@@ -695,43 +706,51 @@ export class FileWatcher {
 			return;
 		}
 
-		for (const eventId of barrier.renameCandidateIds) {
+		for (const eventId of barrier.reconciliationCandidateIds) {
 			const event = this.deferredEvents.find(
-				(candidate): candidate is DurableFileRenameEvent =>
-					this.isDurableFileRename(candidate) &&
-					candidate.id === eventId,
+				(candidate) => candidate.id === eventId,
 			);
-			if (!event) {
+			if (!event || event.action === "upload") {
 				continue;
 			}
-			const outcome = this.syncEngine.classifyPostFullRename(event);
+			const outcome = await this.syncEngine.classifyPostFullEvent(event);
+			if (
+				this.pausedEventSignatures?.get(eventId) !==
+					this.getEventSignature(event) ||
+				!this.deferredEvents.includes(event)
+			) {
+				continue;
+			}
 			if (outcome.status === "completed") {
 				this.acknowledgeEvents([event.id]);
-				barrier.alreadyAppliedRenames++;
+				barrier.alreadyAppliedEvents++;
 				continue;
 			}
 			if (outcome.status === "superseded") {
 				this.acknowledgeEvents([event.id]);
-				barrier.supersededRenames++;
+				barrier.supersededEvents++;
 				continue;
 			}
-			barrier.unresolvedRenames++;
+			barrier.unresolvedEvents++;
 			result.errors.push({
 				path: event.path,
 				operation: "none",
-				code: "watcher-rename-unresolved",
-				message: `Watcher rename remains ambiguous after full reconciliation: ${outcome.reason ?? "unknown"}`,
+				code:
+					event.action === "rename"
+						? "watcher-rename-unresolved"
+						: "watcher-delete-unresolved",
+				message: `Watcher operation remains ambiguous after full reconciliation: ${outcome.reason ?? "unknown"}`,
 			});
 		}
 		await this.waitForPersistence();
-		logger[barrier.unresolvedRenames > 0 ? "warn" : "info"](
-			"Post-full watcher rename settlement completed",
+		logger[barrier.unresolvedEvents > 0 ? "warn" : "info"](
+			"Post-full watcher settlement completed",
 			{
 				sessionId: context.sessionId,
-				candidates: barrier.renameCandidateIds.size,
-				alreadyApplied: barrier.alreadyAppliedRenames,
-				superseded: barrier.supersededRenames,
-				unresolved: barrier.unresolvedRenames,
+				candidates: barrier.reconciliationCandidateIds.size,
+				alreadyApplied: barrier.alreadyAppliedEvents,
+				superseded: barrier.supersededEvents,
+				unresolved: barrier.unresolvedEvents,
 				pendingWatcherEvents: this.deferredEvents.length,
 			},
 		);
@@ -773,10 +792,11 @@ export class FileWatcher {
 				success: outcome.success,
 				capturedUploads: barrier.uploadEventIds.size,
 				acknowledgedUploads: acknowledgedIds.length,
-				renameCandidates: barrier.renameCandidateIds.size,
-				alreadyAppliedRenames: barrier.alreadyAppliedRenames,
-				supersededRenames: barrier.supersededRenames,
-				unresolvedRenames: barrier.unresolvedRenames,
+				reconciliationCandidates:
+					barrier.reconciliationCandidateIds.size,
+				alreadyAppliedEvents: barrier.alreadyAppliedEvents,
+				supersededEvents: barrier.supersededEvents,
+				unresolvedEvents: barrier.unresolvedEvents,
 				uploadsCreatedDuringFull: [...currentUploadIds].filter(
 					(id) => !barrier.uploadEventIds.has(id),
 				).length,
@@ -930,25 +950,35 @@ export class FileWatcher {
 		this.handleFileUpload(file, "modified");
 	}
 
+	private selects(path: string, folder = false): boolean {
+		const { syncPatterns, excludePatterns, syncHiddenFiles } =
+			this.settings;
+		const configDir = this.app.vault?.configDir ?? "";
+		const select = folder ? shouldTraverseSyncDirectory : shouldSyncFile;
+		return select(
+			path,
+			syncPatterns,
+			excludePatterns,
+			syncHiddenFiles,
+			configDir,
+			this.settings.hiddenPatternMode === "explicit",
+		);
+	}
+
 	/** Route create and modify events through one durable upload path. */
 	private handleFileUpload(
 		file: TFile,
 		reason: "created" | "modified",
 	): void {
-		if (isVaultTrashPath(file.path)) {
+		if (!this.selects(file.path)) {
 			return;
 		}
 		this.observeLiveDescendant(file);
 		if (this.syncEngine.consumeInternalWatcherEvent(file.path, "upload")) {
 			return;
 		}
-		if (this.isWatcherFrozen()) {
-			this.deferEvent(this.createFileEvent(file.path, "upload"));
-			return;
-		}
-
 		logger.debug(`File ${reason}: ${file.path}`);
-		this.scheduleSync(file.path, "upload");
+		this.scheduleSync(file.path, "upload", file);
 	}
 
 	/** Retire scheduling references; their events were already queued for persistence before debounce. */
@@ -972,7 +1002,7 @@ export class FileWatcher {
 	 * Handle file deletion
 	 */
 	private handleFileDelete(file: TFile, path = file.path): void {
-		if (isVaultTrashPath(path)) {
+		if (!this.selects(path)) {
 			return;
 		}
 		const now = Date.now();
@@ -985,16 +1015,9 @@ export class FileWatcher {
 				return;
 			}
 		}
-		if (this.syncEngine.consumeInternalWatcherEvent(path, "delete")) {
+		if (this.syncEngine.consumeInternalWatcherEvent(path, "delete", file)) {
 			return;
 		}
-		if (this.isWatcherFrozen()) {
-			const event = this.createFileEvent(path, "delete");
-			this.deferEvent(event);
-			this.cancelPendingSync(path);
-			return;
-		}
-
 		logger.info(`[FileWatcher] File deleted: ${path}`);
 		this.scheduleSync(path, "delete");
 	}
@@ -1003,8 +1026,8 @@ export class FileWatcher {
 	 * Handle file rename
 	 */
 	private handleFileRename(file: TFile, oldPath: string): void {
-		if (isVaultTrashPath(oldPath)) {
-			this.queueTrashRestore(file);
+		if (!this.selects(oldPath)) {
+			this.handleFileCreate(file);
 			return;
 		}
 		if (isVaultTrashPath(file.path)) {
@@ -1046,7 +1069,7 @@ export class FileWatcher {
 	}
 
 	private handleFolderDelete(path: string): void {
-		if (isVaultTrashPath(path)) {
+		if (!this.selects(path, true)) {
 			return;
 		}
 		this.recentFolderDeletes.set(`${path.replace(/\/+$/, "")}/`, {
@@ -1078,16 +1101,7 @@ export class FileWatcher {
 					this.queueTrashRestore(child);
 				}
 			}
-		} else if (
-			this.app.vault.getAbstractFileByPath(entry.path) === entry &&
-			shouldSyncFile(
-				entry.path,
-				this.settings.syncPatterns,
-				this.settings.excludePatterns,
-				this.settings.syncDotObsidian,
-				this.app.vault.configDir,
-			)
-		) {
+		} else if (this.app.vault.getAbstractFileByPath(entry.path) === entry) {
 			this.handleFileCreate(entry);
 		}
 	}
@@ -1140,11 +1154,13 @@ export class FileWatcher {
 	}
 
 	private handleFolderRename(folder: TFolder, oldPath: string): void {
-		if (isVaultTrashPath(oldPath)) {
-			this.queueTrashRestore(folder);
+		if (!this.selects(oldPath, true)) {
+			if (this.selects(folder.path, true)) {
+				this.queueTrashRestore(folder);
+			}
 			return;
 		}
-		if (isVaultTrashPath(folder.path)) {
+		if (!this.selects(folder.path, true)) {
 			if (this.isMechanicalFolderChild(oldPath, folder.path)) {
 				return;
 			}
@@ -1449,6 +1465,11 @@ export class FileWatcher {
 		) {
 			return;
 		}
+		if (!onlyIds && this.syncEngine.hasInterruptedUpload?.()) {
+			// Realtime uploads cannot resolve a concurrent edit on another device.
+			this.scheduleDeferredReplay(true);
+			return;
+		}
 		const events = this.deferredEvents.filter((event) => {
 			const id = this.getEventId(event);
 			if (onlyIds && (!id || !onlyIds.has(id))) {
@@ -1581,7 +1602,7 @@ export class FileWatcher {
 							const outcome = await this.syncEngine.renameFile(
 								event.path,
 								event.targetPath,
-								this.getEventContext(event),
+								event,
 								async (renameOutcome, lifecycle) => {
 									settled = true;
 									await this.settlement.settleRenameEvent(
@@ -1602,6 +1623,8 @@ export class FileWatcher {
 							}
 							if (
 								outcome.status === "retry" &&
+								outcome.requiresFullSync !==
+									"reconcile-rename" &&
 								this.deferredEvents.some(
 									(candidate) =>
 										this.getEventId(candidate) === event.id,
@@ -1671,9 +1694,15 @@ export class FileWatcher {
 		if (this.syncEngine.consumeEpochReplacementRequest?.()) {
 			this.epochReplacementObserved = true;
 			this.requestEpochFullSync();
+		} else if (
+			replayResult.requiresFullSync === "reconcile-rename" ||
+			replayResult.requiresFullSync === "reconcile-delete" ||
+			replayResult.requiresFullSync === "reconcile-upload"
+		) {
+			this.scheduleDeferredReplay(true);
 		}
 		const deferredToFull =
-			this.preparedFullBarrier?.renameCandidateIds.size ?? 0;
+			this.preparedFullBarrier?.reconciliationCandidateIds.size ?? 0;
 		logger[replayResult.retry.length > 0 ? "warn" : "info"](
 			"Durable watcher event replay completed",
 			{
@@ -1702,6 +1731,30 @@ export class FileWatcher {
 		const tracked = this.epochFullSyncRequest;
 	}
 
+	/** Verify only unconsumed local writes and retire only their original event IDs. */
+	private async discardDelayedUploads(): Promise<void> {
+		for (const [id, verify] of this.delayedUploadChecks) {
+			this.delayedUploadChecks.delete(id);
+			const event = this.deferredEvents.find((item) => item.id === id);
+			if (
+				!event ||
+				!(await verify()) ||
+				!this.deferredEvents.includes(event)
+			) {
+				continue;
+			}
+			const pending = this.debounceTimers.get(event.path);
+			if (pending?.event.id === id) {
+				window.clearTimeout(pending.timer);
+				this.debounceTimers.delete(event.path);
+			}
+			if (this.readyFileEvents.get(event.path)?.id === id) {
+				this.readyFileEvents.delete(event.path);
+			}
+			this.acknowledgeEvents([id]);
+		}
+	}
+
 	/** Coalesce waiting requests while retaining a new revision for arrivals during a save. */
 	private persistDeferredEvents(): void {
 		this.queueRevision++;
@@ -1715,6 +1768,9 @@ export class FileWatcher {
 		const save = Promise.resolve().then(async () => {
 			try {
 				while (this.savedPersistRevision < this.dirtyPersistRevision) {
+					if (this.delayedUploadChecks.size) {
+						await this.discardDelayedUploads();
+					}
 					const revision = this.dirtyPersistRevision;
 					const pendingWatcherEvents = this.deferredEvents.length;
 					try {
@@ -1774,8 +1830,27 @@ export class FileWatcher {
 	/**
 	 * Schedule sync with debounce
 	 */
-	private scheduleSync(path: string, action: "upload" | "delete"): void {
+	private scheduleSync(
+		path: string,
+		action: "upload" | "delete",
+		file?: TFile,
+	): void {
 		const event = this.createFileEvent(path, action);
+		const verify = file && this.syncEngine.takeDelayedUploadCheck?.(file);
+		if (
+			verify &&
+			this.persistCallback &&
+			!this.deferredEvents.some((item) => item.path === path)
+		) {
+			this.delayedUploadChecks.set(event.id, verify);
+		}
+		if (this.isWatcherFrozen()) {
+			this.deferEvent(event);
+			if (action === "delete") {
+				this.cancelPendingSync(path);
+			}
+			return;
+		}
 		const retained = this.deferEvent(event);
 		this.cancelPendingSync(path);
 		if (!retained) {
@@ -1872,18 +1947,21 @@ export class FileWatcher {
 	private scheduleDeferredReplay(full = false): void {
 		if (
 			!this.isEnabled ||
-			this.deferredReplayTimer ||
+			(this.deferredReplayTimer && !full) ||
 			this.isWatcherFrozen()
 		) {
 			return;
 		}
+		if (this.deferredReplayTimer) {
+			window.clearTimeout(this.deferredReplayTimer);
+		}
 		this.deferredReplayTimer = window.setTimeout(() => {
 			this.deferredReplayTimer = null;
-			if (!this.isEnabled || !this.canStartAutomatic()) {
+			if (!this.isEnabled || this.isWatcherFrozen()) {
 				return;
 			}
-			if (full && this.fullSyncRequestCallback) {
-				void Promise.resolve(this.fullSyncRequestCallback()).catch(
+			if (full) {
+				void Promise.resolve(this.fullSyncRequestCallback?.()).catch(
 					(error) => {
 						logger.warn(
 							"Deferred reconciliation could not resume",

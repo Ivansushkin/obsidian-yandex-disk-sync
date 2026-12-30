@@ -1,257 +1,166 @@
 # Очереди и параллельные операции
 
-Границы модулей и общего состояния — в [архитектуре](ARCHITECTURE.md).
-Здесь описаны порядок сессий, durability и пределы параллелизма.
+[SyncCoordinator](../src/sync/coordinator.ts) последовательно выполняет
+full, realtime, Force и обслуживание, включая ручной архив и смену шифрования.
+Подготовка занимает очередь до первого ожидания. Повторные запросы full
+объединяются. Внешняя операция резервирует интерфейс и конфигурацию между
+сессиями. Выбор архива не удерживает координатор. Вложенная проверка не
+должна ждать собственного места в той же очереди.
 
-## Сессии
+## Когда можно снять событие
 
-Один `SyncCoordinator` сериализует full, realtime, Force и encryption maintenance.
-Ручной backup использует maintenance того же coordinator. Подготовка считается
-pending work до первого await; повторные full объединяются. Foreground reservation
-блокирует конкурирующие пользовательские операции и connection/scope changes,
-включая промежутки между внутренними сессиями. Диалог выбора архива не удерживает
-coordinator; nested encryption preflight не ставит повторную задачу в ту же очередь.
+[FileWatcher](../src/sync/realtime/watcher.ts) владеет подписками, одной
+сохраняемой очередью и её обработчиком. `queue-rules.ts` преобразует события,
+`settlement.ts` применяет квитанции до подтверждения (ACK). Пауза останавливает
+отправку, но сохраняет наблюдение. Временное наблюдение при выключенном
+realtime не включает его.
 
-Сессия освобождается после settlement/ACK/save и resume. Ошибка prepare/pause
-останавливает body. Resume failure делает successful body неуспешной сессией;
-последующие callbacks получают failure. Cleanup failed session не скрывает исходную
-ошибку. Подтверждённые canonical/physical изменения не откатываются из-за local save.
+| Этап [сессии](../src/sync/engine.ts) | Условие продолжения                                                                                                                                                                                            |
+| ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Подготовка                           | Записать границу очереди, обработать допустимые удаления и переносы до неё. При первом приёме отложить отправку. При паузе зафиксировать ID и подписи событий. Сбой подготовки или паузы останавливает проход. |
+| Завершение full                      | Сохранить результат переносов до `markRemoteObserved`. Снимать только покрытые неизменившиеся события. Поздние правки остаются в очереди.                                                                      |
+| Возобновление                        | Дождаться ACK отправок и записи очереди до повтора новых событий и освобождения координатора. После смены поколения привязать поздние события к принятой базе с сохранением.                                   |
+| Ошибка                               | Не подтверждать оставшуюся работу. Ошибка возобновления исключает успех, даже если индекс уже опубликован. Сохранённые результаты не откатываются. Очистка не скрывает исходную ошибку.                        |
+| Остановка                            | Завершить обязательные сохранения принятой сессии даже при выключенном watcher. Не начинать новый повтор.                                                                                                      |
+| Замена                               | Для [Force](FORCE_SYNC.md) и [приёма шифрования](LOCAL_REPLACEMENT_RECOVERY.md) использовать сохранённую границу операции. До принятия поколения старые события не отправлять.                                 |
 
-## Watcher и persistence
+Изменение локальной версии во время ожидания даёт `ConcurrentSyncChangeError`
+и отложенный результат без подтверждения. Допускаются до двух последующих
+объединённых full. Ошибка чтения или доступа остаётся ошибкой. Внутренние
+уведомления подавлять только на время ожидаемого действия. Снимать отметку
+и при сбое. Для удаления папки различать экземпляры `TFile`, чтобы позднее
+событие старого файла не поглотило удаление нового (FDEL-019).
 
-FileWatcher владеет subscriptions, identity/time allocation, transient aliases,
-одной durable queue и одним drain. `queue-rules.ts` — чистые преобразования
-нормализованных readonly events/submitted IDs; `WatcherSettlement` исполняет
-receipts и ACK через live ports, без своих timers, enabled-state или очереди.
-Receipt effects меняют существующие runtime references до ACK.
+## Сохранение и перезапуск
 
-Debounce объединяет только ещё не submitted edits. Running upload/rename сохраняет
-отдельный successor с прежними ID/seq и causal links. Folder rename сначала делает
-debounce durable, затем переносит оба пути queued child event; submitted child не
-переписывается, но bytes читаются по конечному target. Parent поглощает только
-механические notifications, а новый content по старому source остаётся отдельным.
-Transient aliases промежуточных папок не переживают stop/restart.
+[PluginPersistence](../src/plugin-persistence.ts) снимает общий локальный снимок
+при исполнении записи. До и после неё проверяется поколение загрузки.
+Устаревший черновик не публикуется. При повторном открытии того же Vault новый
+экземпляр ждёт завершения записей предыдущего до чтения.
 
-Folder-delete suppression различает экземпляры `TFile`: live create/modify/rename
-отмечают новых descendants, включая internal upload notifications. Их следующий
-delete сохраняется; запоздалый delete прежнего экземпляра остаётся mechanical
-(`FDEL-019`). Это не меняет persisted events или canonical merge.
+- Синхронные события до старта записи делят один снимок. Пришедшим во время
+  записи нужен следующий. Разрешён один обработчик. После каждого ожидания
+  сверять сохранённую и текущую ревизии. Ошибка видна всем ожидающим.
+  Для повтора нужен новый запрос.
+- Перед сохранением настроек дождаться записи watcher **вне** очереди
+  сохранения. Ожидание изнутри блокирует обе задачи. При выключении realtime
+  снять таймеры, оставить очередь. Интервал 0 отключает расписание.
+- Готовые результаты первого приёма и намерения PUT могут сохраняться группой.
+  Последовательный PUT не ждёт следующего участника. Перед отправкой тела
+  требуется сохранённая [запись журнала](LOCAL_REPLACEMENT_RECOVERY.md#dispatch-and-retirement).
+  Уже начатый запрос может завершиться после отзыва конфигурации.
 
-| Путь                     | Durability boundary                                                                                                                                                                                                                             |
-| ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Normal full              | Prepare сохраняет cutoff и завершает допустимый destructive/rename pre-drain; pause фиксирует signatures. Finalize сохраняет rename settlement до `markRemoteObserved`. Resume дожидается upload ACK/save и только затем допускает late replay. |
-| Initial receive          | Prepare не отправляет destructive cutoff. До полного receive события только durable. Finalize снимает лишь unchanged cutoff signatures; новые/изменившиеся IDs остаются.                                                                        |
-| Failed full              | Нет queue ACK или observed advancement. Обычная ошибка оставляет durable work для retry; typed concurrent drift допускает до двух coalesced follow-up full через существующий watcher callback.                                                 |
-| Stopped/unloaded watcher | Settlement и обязательные saves уже принятой сессии не зависят от enabled-state; новый replay запрещён.                                                                                                                                         |
-| Confirmed Force          | Checkpoint хранит cutoff и optional ID/signature boundary; после verified replacement снимаются только unchanged covered IDs с awaited save. Поздние events сохраняются; recovery сохраняет operation ID/epoch.                                 |
-| Foreign epoch            | Replay заблокирован до full adoption. Late events получают принятые epoch/base revision через awaited resume-save; failure восстанавливает прежний causal snapshot.                                                                             |
+## Порядок правок и переносов
 
-Dirty/saved revisions объединяют watcher saves поверх прежнего `PluginPersistence`.
-До начала callback синхронная пачка даёт один save; arrivals во время await требуют
-следующего save. Один callback работает одновременно. Runner освобождается вместе
-с последней проверкой dirty revision до Promise settlement: arrival в следующем
-microtask получает нового runner. Durable wait после await сверяет актуальную
-revision. Failure виден всем waiters и не превращается в автоматический успешный
-retry без нового явного save request.
+1. Объединять при задержке ввода только ещё не переданные обработчику
+   изменения. Новая правка во время отправки сохраняет связь с предыдущей.
+   Перед переносом папки записать накопленные события и перенести оба пути
+   ожидающих дочерних операций. Уже переданные события не переписывать,
+   байты читать по конечному разрешённому пути. Временные псевдонимы
+   промежуточных папок не переживают перезапуск.
+2. [batch.ts](../src/sync/realtime/batch.ts) сверяет физическую версию с
+   опубликованной до выделения номера и перед каждым PUT. Расхождение
+   передаётся полной сверке. Новая цель требует `overwrite=false`.
+   Квитанция `confirmed-unchanged` не выделяет номер и не подтверждает PUT.
+3. [move-predecessors.ts](../src/sync/files/move-predecessors.ts) завершает
+   PUT известного исходника с прежними ID и номером до переноса. При повторе
+   проверить сохранённый путь и фактическую цель. Восстановление исходника
+   требует проверенного содержимого, актуальных прав и повторного чтения.
+   Под блокировкой сверить автора, номер, ревизию и хеш. Чужой исходник даже
+   с тем же SHA нельзя удалить как свой. Для исключённой цели не читать её
+   байты, отложить перенос до полной сверки.
+4. [rename-batch.ts](../src/sync/realtime/rename-batch.ts) берёт независимый
+   префикс до первого пересечения, исключения, уже переданного события или
+   другой операции. До постановки пометить всю группу, перед выделением
+   номеров проверить её снова. Неподходящую группу вернуть в одиночный режим
+   без расхода номеров. Общие транзакции фиксируют намерения и завершение.
+   Целевые записи при переносе папки наследуют автора, номер и базовую ревизию
+   переноса, а размер и SHA — от исходных файлов.
+5. Для очистки сначала сверить индекс, затем цель и только потом исходник.
+   Повторное использование проверенного тела цели требует актуального SHA-256
+   сервера для тех же байтов и неизменных прав. При одном MD5, отсутствии
+   хеша или расхождении перечитать содержимое. Не совмещать удаление с
+   созданием защитной копии. Отложенное действие не подтверждает событие.
 
-`PluginPersistence` последовательно сохраняет settings, baseline, logical/physical
-work и watcher events одним snapshot, снятым при исполнении задачи. Settings change
-сначала дожидается watcher drain/save, затем ставит свой save; ждать watcher внутри
-settings-save task нельзя из-за взаимной зависимости очередей. Draft публикуется
-только после success. Reload generation проверяется до write и после await;
-in-flight storage write не отменяется, но superseded draft не публикуется.
-Unload-save проверяет admission при исполнении и не повторяет failed load/save.
+## Пределы внутри сессии
 
-Runtime settings (`maxConcurrency`, debounce, interval, realtime) не сбрасывают remote
-admission. Interval меняет timer; `0` выключает scheduler, generation отсекает старые
-callbacks. Realtime off сохраняет events и снимает drain timers. Client ID/logging
-не запускают remote work. Connection/file-scope changes сохраняют stop/drain/save/full
-ordering; token/path инвалидируют admission. Failed save устанавливает отдельный
-`local-persistence` block, снимаемый явным успешным settings repair.
+`maxConcurrency` задаёт от 1 до 40 одновременных операций, по умолчанию 20.
+Меньшие пределы ниже учитывают настройку. Оценка 8 МиБ ограничивает набор
+данных в окне. Она не ограничивает память приложения, буферы шифрования
+или размер отдельного файла.
 
-## Внутри сессии
+| Работа                                              | Предел и порядок                                                                                                                                                                                                                  |
+| --------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Обход каталогов                                     | До `maxConcurrency`. Страницы одной папки последовательно. Дочернюю папку можно начать при свободном месте. Локальный и удалённый обходы full завершаются до сравнения.                                                           |
+| [Скачивания](../src/sync/files/transfer-windows.ts) | Мелкий файл занимает до 8 МиБ / число одновременных чтений. Для одних мелких файлов full поддерживает заполненный пул. В смешанном наборе крупный дополняют меньшими, до 4 в окне. Неизвестный размер или более 8 МиБ — отдельно. |
+| Force с Диска                                       | До 20 мелких или 4 в смешанном окне. Проверки источника останавливают следующие окна при ошибке. При переносе независимые действия продолжаются. Записи в Vault и сохранение остатка последовательны.                             |
+| Realtime                                            | До 32 событий и ориентировочно 8 МиБ открытых байтов. Отправки последовательны. Если оценка занижена, допустимо одно лишнее чтение. Освободить лишние байты, перечитать со свежим хешем в следующем окне.                         |
+| Переименования                                      | До 32 событий. Для физических действий всех корней один общий предел в 4 задачи.                                                                                                                                                  |
+| Проверка принятых PUT и целей шифрования            | До 4 чтений метаданных. Повторно проверить права и актуальность записей после группы. Исправления и публикация последовательны.                                                                                                   |
+| Смена шифрования                                    | До 4 соседних папок перед следующим уровнем. До 4 задач очистки после публикации, у каждой своя сессия чтения. Откат до публикации последовательный.                                                                              |
 
-| Работа                                          | Параллелизм и порядок                                                                                                                            |
-| ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Обычные независимые transfers и directory reads | `maxConcurrency`, целое 1–40, default 20; сохранённая настройка не заменяется.                                                                   |
-| Страницы одного каталога                        | Последовательно, полная pagination и identity checks. Dynamic traversal запускает потомка при свободном слоте без барьера уровня.                |
-| Canonical transactions и plugin persistence     | Последовательно у своих владельцев.                                                                                                              |
-| Local и remote full scans                       | Перекрываются после admission/adoption/recovery; обе ветви joined до classification даже при failure.                                            |
-| Direct Force с Диска в Obsidian                 | До 20 мелких чтений или четырёх в смешанном окне с учётом `maxConcurrency` и оценки 8 МиБ. Записи Vault и сохранения checkpoint последовательны. |
-| Скачивания обычного full                        | Только мелкие файлы идут скользящим пулом. Смешанные размеры группируются в окна по оценке 8 МиБ.                                                |
-| Realtime upload/delete                          | Последовательные окна; внутри uploads последовательны.                                                                                           |
-| Независимые rename roots                        | До 32 events; physical tasks всех папок/файлов используют общий лимит `min(maxConcurrency, 4)`.                                                  |
-| Post-commit encryption cleanup                  | До `max(1, min(maxConcurrency, 4))` workers; у каждого отдельная canonical read-session.                                                         |
-| Encryption rewrite mkdir                        | До четырёх siblings одной глубины, затем depth barrier; остальные callers default 1.                                                             |
-| Pre-commit encryption rollback                  | Последовательно, с source authority и fingerprint guards.                                                                                        |
+Перед следующим окном realtime завершить публикацию, проверку отклонённых
+и принятых PUT, очистку, сохранение и ACK. Освободить снимки. При сбое
+оставить необработанный хвост с прежними ID и номерами.
 
-`runWithConcurrencySettled` возвращает отдельные outcomes. Первая ошибка traversal
-останавливает новые directory tasks, уже начатые завершаются без partial success.
-Force продолжает независимые действия после ошибки по своему direct-v1 контракту.
-Encryption cleanup после первой ошибки прекращает admissions и joins все sent
-requests до recovery/codec change, сохраняя первую ошибку независимо от порядка
-завершения. Readers закрываются в `finally` до смены authority.
+При первом приёме и дополнении отпечатков использовать список родительской
+папки только при известной меньшей стоимости в страницах. Отсутствие записи
+проверять отдельным GET. Неполные списки, дубли и изменения типа отвергать.
+После DELETE получать новый список. Предыдущий обход даёт только оценку
+стоимости. При несовпадении первого отпечатка скачивать в исходный срок.
 
-Read-session reuse не кеширует write authority. Каждая initial/full evaluation
-получает новую fully paginated stable root pair для scope/manifest/canonical checks.
-Matching service SHA-256/MD5 разрешает reuse verified bytes, no-hash/drift — новый
-stable download. Startup/full одной invocation могут делить service session;
-будущая invocation, recovery или codec/config drift её не наследуют. Config/pause
-ABA, unload и закрытие session запрещают late publication. Подробный контракт —
-[чтение и lifetime](ARCHITECTURE.md#чтение-snapshots-и-lifetime).
+Ошибка обхода Диска, таймаут скачивания или сбой очистки шифрования
+останавливают выдачу новых задач соответствующей группы. Дождаться начатых
+до смены кодека или восстановления. Не учитывать пропущенные задачи в
+прогрессе. Исключение для локального подкаталога описано в
+[полной сверке](ARCHITECTURE.md#полная-сверка).
 
-Initial identical metadata reads идут bounded группой с authority checks до/после.
-Совпавшие fingerprints подтверждают только baselines одним coherent save. Miss
-сразу запускает guarded download внутри той же task с исходными metadata/budget.
-Targeted collector выбирает parent listing лишь при известной меньшей стоимости
-страниц, иначе GET. Missing listing entry требует GET; partial/duplicate/type-drift
-listing отклоняется. После bulk дополняются live missing stamps, включая старые,
-без повторного обхода незатронутых веток (`SYNC-044`–`SYNC-046`).
+## Сеть и возврат после сна
 
-Encryption target verification и первичная accepted-upload metadata используют
-тот же collector с отдельным лимитом `max(1, min(maxConcurrency, 4))`. Callbacks
-только собирают observations; repair/stamps/commits выполняются последовательно.
-Encryption использует fresh parent listings после DELETE, а не pre-delete metadata;
-стоимость страниц известна из предыдущего scan. Первые tasks разных parent идут
-раньше siblings, чтобы ожидающие общий listing не заняли все слоты.
-Первая ошибка останавливает admissions и сохраняется после join; финальная
-проверка lifetime/config имеет приоритет и запрещает recovery под новой конфигурацией.
-Accepted uploads повторно проверяют relevant canonical entries и encryption admission
-до receipt/ACK; prefetched metadata не разрешает corrective PUT/retry.
+[RemoteReadTransport](../src/api/read-transport.ts) удерживает место до
+фактического завершения запроса, даже если ожидание прекратилось.
 
-## Rename и causal handoff
+- На снимок или скачивание отведено 60 с с учётом очереди, метаданных,
+  ссылки, передачи и задержек. На попытку API GET метаданных или ссылки —
+  15 с, всего до четырёх попыток. При незавершившемся запросе допустима
+  одна замена из отдельного резерва в два места на клиент. Прямую передачу
+  байтов и опрос операции в этой ситуации не дублировать. Просроченный
+  запрос из очереди не запускать, запоздалый результат не применять.
+- Временный обрыв скачивания после завершения запроса допускает новую ссылку.
+  HTTP 404 по ссылке не доказывает отсутствия файла. После DELETE или MOVE
+  и смены подключения или кодека сбросить кеш папок. После транспортного
+  404 или известного 409 об отсутствии родителя проверить родителя через GET.
+  Только подтверждённый 404 разрешает пересоздание и один повтор. Ошибка
+  проверки прав и конфликт эксклюзивного создания такого права не дают.
+- Перед каждой попыткой записи повторять [проверки полномочий](ARCHITECTURE.md#чтение-snapshots-и-lifetime).
+  При DELETE отказ проверки или сбой опроса после HTTP 202 оставляет действие
+  в очереди. Не повторять PUT вслепую.
 
-Batch не перескакивает через submitted/excluded event, upload/delete или пересечение
-source/target. Watcher отмечает весь предложенный префикс submitted до coordinator;
-engine перепроверяет eligibility до allocation. Только unchanged causal snapshots
-попадают в fast path; неподходящий префикс возвращается одиночной обработке без
-новых sequences. Общие staging helpers обслуживают single/batch; intent/completion
-commits общие для подтверждённых roots. Deferred/obsolete action не ACK событие.
+[MobileSyncRecovery](../src/sync/mobile-recovery.ts) работает и на desktop.
+В фоне новые автоматические операции ждут, текущие сохраняют свои ограничения.
+При видимом окне каждые 5 с проверяется разрыв исполнения от 30 с или ход
+часов назад. Возврат, восстановление сети и другие сигналы за 500 мс
+объединяются. Дождаться завершения текущей работы и всех нативных запросов.
+Через 60 с ожидания показать неопределённый результат. Не сбрасывать клиент.
+Закрыть запрос может только свежий full с подтверждённым сохранением.
 
-Tracked-source PUT завершается со своим ID/seq до rename (`SYNC-049`). После restart
-source подтверждается plaintext SHA и fresh canonical/manifest/physical authority.
-При отсутствии own source допускается guarded rematerialization frozen target с
-прежним put ID/seq, затем read-back, source commit/accepted repair и move. Under-lock
-source validator не превращает foreign same-SHA successor в own put. При чужом
-source применяется обычный put-target; foreign bytes не удаляются. Новый unsynced
-source сохраняет отдельный coalesced handoff.
-
-Canonical authority предшествует physical observations для MOVE/DELETE. Cleanup
-доказывает canonical, target, затем fresh source; backup и source removal не
-перекрываются. Target body proof reusable только с fresh server SHA-256, связанным
-с фактически скачанными raw bytes, и той же logical/config authority. MD5-only,
-no-hash или drift требуют stable logical read. `confirmed-unchanged` receipt требует
-plaintext/causal/physical/manifest agreement, не выделяет sequence и не ACK put.
-Rename baseline продвигается после completion commit, не посреди physical batch.
-
-`withWriteGuard` проверяет synchronous lifetime после awaited remote guard прямо
-перед dispatch, включая retry/recovery. Callback снимается в `finally`; ни read
-reuse, ни prepared snapshot не заменяют fresh write authority. Same-root canonical
-MOVE может использовать `existingParentOnly`: пропускается parent preparation,
-но не guard, exclusive MOVE, polling или ambiguous recovery; missing root не создаётся.
-
-## Папки, retry и memory
-
-Remote-folder cache — наблюдение; delete/move и token/path/codec changes его
-инвалидируют. Upload transport 404 или известный path-missing 409 допускает parent
-GET; только подтверждённый GET 404 разрешает пересоздание и один retry. Exclusive
-или неизвестный 409 не разрешает overwrite. Guard error, включая 404, не является
-ответом transport и не разрешает новый PUT/mkdir. Direct Force очищает folder cache
-перед apply/recovery.
-
-Каждая DELETE attempt повторяет beforeAttempt authority; callback failure не
-подтверждается отсутствием. Polling failure после 202 также оставляет action
-pending. Успешный transport требует проверки результата. Ordinary cleanup имеет
-fingerprint guards; direct Force и новые encryption replacements используют свои
-явные destructive authority, не старые fingerprints назначения. Ordinary remote
-pruning выключен; replacement может рекурсивно удалять разрешённый subtree.
-
-Read budget — 60 s; stable raw/logical и direct download делят его между queue wait,
-metadata/link/bytes/backoff. API metadata/link attempt — 15 s; максимум четыре
-attempts, после unresolved timeout — максимум один replacement. Native occupancy
-удерживается до реального settlement: основной пул равен `maxConcurrency`, reserve
-для replacement имеет два места. Queue wait ограничен тем же budget; истёкший или
-отозванный waiter не запускает HTTP после получения permit. Config changes,
-pause/resume и unload отзывают старые waits. Signed bytes и polling после unresolved
-timeout не дублируются; поздние bytes не применяются. Queued downloads не запускаются после failure; уже начатые tasks
-joined до освобождения сессии. Пропущенные tasks не увеличивают progress.
-
-Realtime content windows имеют предел 32 events / целевые 8 MiB retained plaintext;
-oversized file идёт отдельно. Stat — оценка, byteLength — факт. Заниженный stat
-временно допускает budget + один read: лишние bytes освобождаются, следующий snapshot
-перечитывается с новым SHA. Это не hard cap JS heap, encryption buffers или файла.
-
-Окно завершает canonical/rejected settlement, accepted repair, cleanup, coherent
-save и watcher receipts/ACK/save до следующего prepare. Snapshots освобождаются;
-aggregate result содержит metadata. Settled runtime IDs удаляются после receipt
-reducer, чтобы поздний rename не ждал уже доставленный receipt. Failure оставляет
-suffix durable, prefix ID/seq не перенумеровываются. Больше окон может увеличить
-число commits и сетевых запросов.
-
-Digest-only backup читает один файл за раз и удерживает identities, тогда как
-ZIP/envelope materialize полный архив. Filter/order/digest совпадают с materialized
-snapshot; source read/auth/decrypt failure блокирует proof. Политика архивов и
-пределы памяти — [BACKUP.md](BACKUP.md). Большая concurrency увеличивает число
-одновременных buffers; request counts и сумма request durations не измеряют latency
-или mobile heap.
-
-## Replacement и epoch adoption
-
-[Direct Force](FORCE_SYNC.md) использует тот же coordinator и frozen filters для source/destination
-inventory. Исключённые/protected descendants запрещают recursive deletion предка. Coherent direct-v1 checkpoint предшествует purge; independent failures
-оставляют remainder. Ordinary full продолжает его до merge без повторного broad
-purge. Failed subtree delete возвращает затрагиваемые copies в pending, чтобы retry
-не удалил уже записанные bytes. Cutover снимает старые queues и covered watcher IDs,
-сохраняя late events. Foreign offline delta требует accept/preserve/later.
-
-Оба прохода проверки источника и перенос с Диска используют ограниченные окна
-чтения. Мелкие файлы собираются вместе. В остальных окнах самый крупный
-из оставшихся файлов дополняется теми, что помещаются в бюджет. Файл больше
-8 МиБ или неизвестного размера занимает своё окно. Перед копированием Force
-уточняет размеры ближайшего окна и передаёт то же наблюдение и бюджет
-в стабильное скачивание. При ошибке
-проверки следующее окно не начинается, текущие чтения завершаются до возврата
-ошибки. В переносе ошибки отдельных файлов сохраняют остаток для восстановления.
-Перед локальной записью проверяются актуальные watcher events и поколение
-подключения. Файл снимается с очереди только после сохранения checkpoint.
-
-Обычный full использует размеры из плана сверки. Для набора из одних мелких
-файлов сохраняется скользящий пул. В смешанном наборе таймаут останавливает
-следующие окна, а уже начатые операции завершаются по текущим правилам.
-
-Новые [encryption transitions](E2E_ENCRYPTION.md) фиксируют per-file verified reference внутри frozen filters,
-fresh epoch и durable deletion cover. `planRecursiveDeletes` схлопывает только
-полностью removable subtree без protected/excluded/live descendants. Filter coverage
-проверяется до collapse. Workers повторяют fresh authority/cover/lifetime checks
-на каждом DELETE/retry; ambiguous sent request требует authority/absence proof,
-guard refusal не ACK. Legacy checkpoint без replacement сохраняет fingerprint policy.
-
-Foreign full принимает stable encryption replacement до ordinary merge и coherently
-заменяет selected local bytes/baseline/old-generation queues. Realtime PUT проверяет
-maintenance/epoch/manifest перед каждой попыткой. Уже sent foreign request невозможно
-отозвать server-side: Force и encryption replacement не дают fencing guarantee.
+При временной сетевой ошибке — до трёх новых попыток через 5, 15 и 60 с,
+затем проверка метаданных через 5 минут. Только её успех возобновляет обмен.
+Повторные сигналы не сбрасывают счётчик. Ошибки доступа, данных и сохранения
+не повторяются автоматически. Смена конфигурации, пауза, отключение автоматики
+или выгрузка отменяют автоматическое ожидание. Ручной full возможен и в ручном
+режиме, но ждёт прежней записи и окончания задержки OAuth.
 
 ## Проверки
 
-[Каталог](SYNC_USER_SCENARIOS.md) фиксирует outcomes, а [AGENTS.md](../AGENTS.md#documentation-and-testing)
-— политику минимальных algorithm tests. Functional harness исполняет реальные
-watcher/engine/IndexManager/client/adapter/codecs с synthetic filesystem/HTTP,
-проверяет exact bytes, canonical, baselines, FIFO и JSON restart.
+[Каталог](SYNC_USER_SCENARIOS.md) связывает условия и ожидаемый результат.
 
-Диагностика эффективности: `npm run check:sync-efficiency -- --out <fresh.json>`.
-Отдельные режимы: `--realtime-boundaries`, `--rename-latency`,
-`--encryption-transitions`, `--verify-oracle`. Они не подтверждают native events,
-сетевую latency, throttling или mobile memory. Реальная приёмка —
-[SMOKE_TESTS.md](SMOKE_TESTS.md).
-
-## Изменения во время сессии
-
-Pause останавливает replay, сохраняя observation. Observer-only до settlement не
-включает realtime. Internal receipt снимается после native mutation, включая
-failure. Recursive internal delete подавляет свои descendant events. Поздние
-signatures не снимаются старым cutoff.
-
-`ConcurrentSyncChangeError` даёт deferred без success, error UI, ACK или observed
-advancement. Read/access failure остаётся ошибкой. Canonical rediscovery сохраняет
-read budget; unstable pagination имеет bounded restart. Put перед move получает
-FIFO ACK после verified physical source и canonical commit без смены ID/sequence.
+- SYNC-021…027, SYNC-037…038, PERF-013 — `tests/full-sync-barrier.test.ts`,
+  `tests/realtime-windows.test.ts`, `tests/file-watcher.test.ts`.
+- MOVE-035…045, SYNC-049, PERF-011 — `tests/rename-batch.test.ts`,
+  `tests/file-rename.test.ts`. При изменении порядка — [замер задержки](URGENT_EDIT_DURING_FULL.md).
+- NET-016…021, SYNC-044, PERF-016…017 — `tests/yandex-client.test.ts`,
+  `tests/remote-read-concurrency.test.ts` и [замеры](SYNC_PERFORMANCE_VALIDATION.md).
+- MOBILE-RECOVERY-001…007, LIFECYCLE-001…007 — `tests/mobile-recovery.test.ts`.
+  [Ручная проверка](SMOKE_TESTS.md) — TC-LIFECYCLE-01, TC-MOBILE-RECOVERY-01,
+  TC-READ-RETRY-01 и TC-CONCURRENT-01.

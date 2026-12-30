@@ -48,60 +48,69 @@ Install [BRAT](https://github.com/TfTHacker/obsidian42-brat) and add
 
 ## First connection
 
-1. Back up your local vault.
-2. Open the plugin settings, choose a dedicated Disk folder, for example
-   `obsidian-sync/my-vault`, and review the synchronization filters.
-3. “Sign in with Yandex” is selected by default. When shared sign-in is configured
-   in the build, click “Sign in”, approve access in your browser, then
-   return to Obsidian or paste the displayed code. Wait for the full sync to finish.
-4. If shared sign-in is unavailable or you use your own application, choose manual
-   setup: create an application through [Yandex OAuth](https://oauth.yandex.ru/)
-   with Disk read and write permissions, obtain and paste its token, then run a
-   full sync. Use a separate remote folder for each vault.
+1. Back up the vault. Before upgrading, read the [release notes](CHANGELOG.md)
+   and update **all devices**. Older versions cannot read an index containing
+   pending overwrites.
+2. In plugin settings, choose a separate Disk folder per vault, such as
+   `obsidian-sync/my-vault`. Check the [file filters](#file-filters).
+3. Choose **Sign in with Yandex** and click **Sign in**. Approve access in the
+   browser and let it reopen the same vault. If Obsidian restarts or the attempt
+   expires, start sign-in again.
+4. Click **Synchronize** to start the first full sync. Repeat this step after
+   manually changing the token or Disk folder. If a transfer fails, retry it
+   without signing in again.
 
-Starting shared sign-in clears the previous manual Client ID and token; canceling
-does not restore them. Existing manual connections keep working after an update.
-Moving to shared sign-in is optional and verifies that the remote folder is the same. After new
-credentials are saved, a successful manual full sync enables automation; a failed
-full can be retried without another sign-in. Manual token or folder changes also
-require a successful manual full sync.
+**Manual token (advanced)** is available if shared sign-in is unavailable or
+you prefer your own app. Register it in [Yandex OAuth](https://oauth.yandex.ru/)
+with Disk read and write access. Enter its Client ID, click **Get token**,
+paste the token, then click **Sign in** and **Synchronize**. Existing manual
+connections keep working. Starting shared sign-in clears the previous manual
+Client ID and token even if you cancel. The plugin checks the folder identity
+before accepting the new connection.
 
-If the remote folder is empty, local files are uploaded. If the local vault is
-empty, cloud files are downloaded. When a new device joins existing cloud data,
-cloud versions are received first. Different local versions are preserved in
-`.obsidian/plugins/yandex-disk-sync/overwritten/`; local-only files are kept and
-uploaded after the initial receive.
-
-To connect another device, install the plugin, sign in to the same account (or
-paste a manual token), select the same remote folder and run a full sync. For encrypted data, enter the same
-encryption password when prompted.
-
-Use the same plugin version on all devices. Older and newer builds must not work
-with the same remote folder concurrently. Before upgrading an existing setup,
-read the instructions accompanying the release and back up your vault.
+**On another device**, use the same account, Disk folder and encryption
+password when prompted. An empty Disk folder receives local files. When
+cloud files exist, the new device takes those versions first, saves differing
+local versions under `.obsidian/plugins/yandex-disk-sync/overwritten/` by
+default, then uploads local-only files.
 
 ## Everyday use
 
-Enable real-time synchronization to upload local changes automatically. Periodic
-full synchronization also checks for changes from other devices. You can run a
-full sync manually whenever needed.
+- **Real-time sync** uploads local edits after the configured delay. **Max
+  concurrent operations** limits parallel transfers and metadata reads.
+- **Full sync** checks both sides, including files Obsidian missed. Set the
+  interval to zero to disable scheduled checks. Run **Synchronize** to fetch
+  changes from other devices on demand.
+- The command palette offers sync, pause/resume and backup. Open **YD** for
+  progress, last success, errors, controls and logs. An idle indicator does
+  not confirm that you have received other devices' changes.
+- For an unconfirmed upload, use **Check again** in File filters. **Get new
+  files** appears when independent downloads are safe. If an old upload
+  arrives late, full sync on a device with the published contents restores
+  them under the original name and keeps different bytes in a conflict file.
+  A device without those contents waits for another device to restore the file.
 
-| Setting                   | Purpose                                                          |
-| ------------------------- | ---------------------------------------------------------------- |
-| Real-time sync            | Upload local changes automatically.                              |
-| Full sync interval        | Set how often to check the whole vault; zero means manual only.  |
-| Sync delay                | Wait briefly after an edit before uploading.                     |
-| Max concurrent operations | Adjust the number of parallel file transfers and metadata reads. |
-| Include/exclude patterns  | Choose which files to synchronize using glob patterns.           |
-| Sync config folder        | Include Obsidian settings in synchronization.                    |
+### File filters
 
-The plugin's own data and the remote `.backup` folder are protected and excluded
-from synchronization.
+**Sync other hidden files and folders** is off by default. If you synced
+settings before upgrading, confirm the expanded selection on each device.
+Turning it off leaves both copies in place. You can adopt the new rules
+later in File filters.
 
-The command palette offers full sync, pause/resume and backup creation. Click or
-tap the `YD` indicator to see progress, the last successful sync and errors. Its
-expanded view also offers sync, pause/resume and log actions. An idle indicator
-does not mean that changes on another device have already reached this one.
+- A leading dot at any depth counts, e.g. `Notes/.private/a.md`. The switch
+  also covers the active Obsidian configuration folder. Extensions and OS
+  attributes do not affect the rule.
+- To add just one hidden folder to ordinary files, keep `**` and add
+  `.obsidian3` on its own include line. This selects the entire folder even
+  with the switch off. Exclusions always win, e.g. `.obsidian3/cache/**`
+  or `.obsidian3/workspace.json` relative to the vault root.
+- Both lists apply together when you leave settings, start manual sync there
+  or change the switch. Hidden files use the same conflict rules as notes.
+  Root `.trash`, service files, this plugin's own data and `.backup` stay excluded.
+
+Review exclusions such as `.git/**` first. Hidden folders can contain private
+data and executable plugin code. Sync only trusted vaults. Some settings
+require an Obsidian restart.
 
 ### Conflicts and deletions
 
@@ -109,6 +118,14 @@ When both sides change a file, the plugin preserves a conflict copy. During
 ordinary sync, a file deletion takes priority over a concurrent edit; displaced
 local content is preserved before replacement or deletion. Review conflict and
 protective copies before removing them.
+
+If the include list prevents saving a conflict copy, keep the current patterns
+and add one that matches the copy, or clear the include list to select all
+files. Exclusions and the hidden files setting still apply.
+
+If the connection drops while sending a file, run sync again. The plugin
+checks Disk and compares both versions before sending any changes. If Disk
+explicitly accepted the upload for processing, sync waits for confirmation.
 
 For details, see [conflict handling](docs/CONFLICTS.md).
 
@@ -132,18 +149,24 @@ Use Force only when you want to replace one side with the other:
 - **Local → Disk:** replace selected cloud files with files from this device.
 - **Disk → local:** replace selected local files with files from Yandex Disk.
 
-Both directions respect include/exclude filters, the Obsidian settings switch
+Both directions respect include/exclude filters, the hidden files switch
 and protected paths. Excluded files and the running sync plugin are preserved.
 
 > **Force replaces destination files**
 >
 > Check the direction and source before confirming. The confirmation dialog
 > offers an archive, disabled by default. Without it, Force creates no protective
-> or conflict copies. A readable empty source clears the selected destination.
+> or conflict copies. An empty source at confirmation clears the selected destination.
+> If a selected source disappears before clearing starts, Force stops.
 
-An unreadable source blocks replacement. Partial failures can be retried by a
-normal full sync. Other devices do not have to stop, but their late requests can
-affect the result. Restart Obsidian after replacing its settings.
+An unreadable source blocks replacement. Full sync resumes only after checking
+the replacement, filters and remaining targets. If the selection changed,
+restore the previous filters and hidden files setting or confirm a new replacement.
+Settings shows the remaining work and lets you check for a completed replacement
+on another device. If an upload is still unconfirmed, use **Check again**.
+
+Let other devices finish uploading before starting Force. Requests already sent
+can still change files or the index. Restart Obsidian after replacing its settings.
 
 See [Force documentation](docs/FORCE_SYNC.md).
 

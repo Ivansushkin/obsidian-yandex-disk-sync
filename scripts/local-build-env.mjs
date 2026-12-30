@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import process from "node:process";
 
@@ -11,42 +11,51 @@ function readLocalEnvironment(rootDir) {
 		return {};
 	}
 
-	let localEnvironment;
+	const localEnvironment = Object.create(null);
 	try {
-		const source = readFileSync(envPath, "utf8");
-		const assignmentLines = source
-			.split(/\r?\n/u)
-			.map((line) => line.trim())
-			.filter((line) => line && !line.startsWith("#"));
-		if (
-			assignmentLines.some(
-				(line) =>
-					!/^(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=/u.test(line),
-			) ||
-			assignmentLines.filter((line) =>
-				/^(?:export\s+)?YANDEX_PLUGIN_PATH\s*=/u.test(line),
-			).length > 1
-		) {
-			throw new Error(
-				"unsupported syntax or duplicate YANDEX_PLUGIN_PATH",
-			);
-		}
-		localEnvironment = {};
-		for (const line of assignmentLines) {
-			const assignment = line.replace(/^export\s+/u, "");
+		const lines = readFileSync(envPath, "utf8").split(/\r?\n/u);
+		for (let i = 0; i < lines.length; i++) {
+			const line = lines[i].trim();
+			if (!line || line.startsWith("#")) {
+				continue;
+			}
+			const assignment =
+				/^(?:export\s+)?([A-Za-z_]\w*)\s*=\s*(.*)$/u.exec(line);
+			if (!assignment) {
+				throw new Error("Unsupported assignment in .env");
+			}
+			const [, key, initial] = assignment;
+			const destination =
+				key === "YANDEX_PLUGIN_PATHS" || key === "YANDEX_PLUGIN_PATH";
+			if (destination && Object.hasOwn(localEnvironment, key)) {
+				throw new Error(`Duplicate ${key} in .env`);
+			}
+			let value = initial;
+			if (destination && /^['"`]/u.test(value)) {
+				const quote = value[0];
+				const parts = [value.slice(1)];
+				while (!parts.at(-1).includes(quote) && i + 1 < lines.length) {
+					parts.push(lines[++i]);
+				}
+				const last = parts.pop();
+				const end = last.indexOf(quote);
+				if (end < 0 || !/^\s*(?:#.*)?$/u.test(last.slice(end + 1))) {
+					throw new Error(`Invalid quoted ${key} in .env`);
+				}
+				parts.push(last.slice(0, end));
+				localEnvironment[key] = parts.join("\n");
+				continue;
+			}
 			// Preserve existing quoted values, including escapes the Node parser treats differently.
 			const quoted =
-				/^(\w+)\s*=\s*('(?:\\'|[^'])*'|"(?:\\"|[^"])*"|`(?:\\`|[^`])*`)\s*(?:#.*)?$/u.exec(
-					assignment,
+				/^('(?:\\'|[^'])*'|"(?:\\"|[^"])*"|`(?:\\`|[^`])*`)\s*(?:#.*)?$/u.exec(
+					value,
 				);
 			if (!quoted) {
-				const separator = assignment.indexOf("=");
-				const key = assignment.slice(0, separator).trimEnd();
-				const value = assignment.slice(separator + 1);
 				localEnvironment[key] = value.split("#", 1)[0].trim();
 				continue;
 			}
-			const [, key, value] = quoted;
+			value = quoted[1];
 			const inner = value.slice(1, -1);
 			localEnvironment[key] = value.startsWith('"')
 				? inner.replaceAll("\\n", "\n").replaceAll("\\r", "\r")
@@ -68,18 +77,17 @@ export function readLocalOAuthSecret(rootDir = process.cwd()) {
 	);
 }
 
-/** Read the local test-vault destination without inheriting shell variables. */
-export function readLocalPluginPath(rootDir = process.cwd()) {
-	const configuredPath =
-		readLocalEnvironment(rootDir).YANDEX_PLUGIN_PATH?.trim();
-	if (!configuredPath) {
-		return null;
+/** Prefer a local multiline list, falling back to the original single path. */
+export function readLocalPluginPaths(rootDir = process.cwd()) {
+	const env = readLocalEnvironment(rootDir);
+	const configured =
+		env.YANDEX_PLUGIN_PATHS?.trim() || env.YANDEX_PLUGIN_PATH || "";
+	const dirs = configured
+		.split("\n")
+		.map((dir) => dir.trim())
+		.filter(Boolean);
+	if (!dirs.every((dir) => path.isAbsolute(dir))) {
+		throw new Error("Plugin installation paths in .env must be absolute.");
 	}
-	if (!path.isAbsolute(configuredPath)) {
-		throw new Error("YANDEX_PLUGIN_PATH in .env must be an absolute path");
-	}
-	if (existsSync(configuredPath) && !statSync(configuredPath).isDirectory()) {
-		throw new Error("YANDEX_PLUGIN_PATH in .env must point to a directory");
-	}
-	return configuredPath;
+	return [...new Set(dirs.map((dir) => path.resolve(dir)))];
 }

@@ -1,7 +1,48 @@
-import type { FileMetadata, FolderTombstone } from "../../types";
+import type { FileMetadata, FolderTombstone, UploadIntent } from "../../types";
 import { CURRENT_INDEX_FORMAT } from "../../types";
 import { parseStable1xIndex } from "../../compatibility/stable-1x";
 import { getRecordValue, setRecordValue } from "../../utils/record-utils";
+
+/** Keep eight exact attempts per path plus a conservative record of older uncertainty. */
+export function compactUploadIntents(entries: UploadIntent[]): UploadIntent[] {
+	if (entries.length <= 8) {
+		return entries;
+	}
+	const paths = new Map<string, UploadIntent[]>();
+	for (const item of entries) {
+		const group = paths.get(item.path);
+		if (!group) {
+			paths.set(item.path, [item]);
+			continue;
+		}
+		group.push(item);
+		if (group.length > 9) {
+			const oldest = group.shift()!;
+			group[0] = {
+				...oldest,
+				sha256: null,
+				revision: Math.min(oldest.revision, group[0]!.revision),
+			};
+		}
+	}
+	return [...paths.values()].flat();
+}
+
+/** Only an observed different version after publication can displace a winner. */
+export function matchesLateUpload(
+	item: UploadIntent,
+	current?: FileMetadata,
+	hash?: string,
+): boolean {
+	return (
+		!!hash &&
+		!!current &&
+		!current.deleted &&
+		current.sha256 !== hash &&
+		item.revision < (current.changedRevision ?? 0) &&
+		(item.sha256 === null || item.sha256 === hash)
+	);
+}
 
 /**
  * Classify current canonical data and the stable 1.x migration input.
@@ -30,42 +71,43 @@ export function isPathInsideFolder(path: string, folderPath: string): boolean {
 	return path === normalizedFolder || path.startsWith(`${normalizedFolder}/`);
 }
 
-export interface FolderDeleteTargets {
-	knownDescendants: number;
-	livePaths: string[];
-	historicalTombstonesSkipped: number;
-}
-
-/**
- * Select live canonical descendants that require physical folder deletion.
- */
-export function collectFolderDeleteTargets(
+/** Excluded history and local-only paths restrict a prefix but never authorize a deletion. */
+export function selectFolderDeleteTargets(
 	files: Record<string, FileMetadata>,
 	folderPath: string,
-): FolderDeleteTargets {
-	const normalizedFolder = folderPath.replace(/\/+$/, "");
-	const livePaths: string[] = [];
+	knownPaths: ReadonlySet<string>,
+	shouldSync: (path: string) => boolean,
+) {
+	const prefix = folderPath.replace(/\/+$/, "") + "/";
+	const selected: string[] = [];
+	let mixed = false;
 	let knownDescendants = 0;
 	let historicalTombstonesSkipped = 0;
-
-	for (const [path, metadata] of Object.entries(files)) {
-		if (
-			path === normalizedFolder ||
-			!isPathInsideFolder(path, normalizedFolder)
-		) {
+	for (const path of knownPaths) {
+		if (!path.startsWith(prefix)) {
+			continue;
+		}
+		const metadata = getRecordValue(files, path);
+		if (!metadata) {
+			mixed = true;
 			continue;
 		}
 		knownDescendants++;
+		const included = shouldSync(path);
+		if (!included) {
+			mixed = true;
+		}
 		if (metadata.deleted) {
 			historicalTombstonesSkipped++;
-			continue;
+		} else if (included) {
+			selected.push(path);
 		}
-		livePaths.push(path);
 	}
-
 	return {
+		selected,
+		mixed,
 		knownDescendants,
-		livePaths,
+		liveTargets: knownDescendants - historicalTombstonesSkipped,
 		historicalTombstonesSkipped,
 	};
 }
@@ -81,9 +123,27 @@ export function getPublishedFolderDeletion(
 		return null;
 	}
 	const folder = getRecordValue(tombstones, parent);
-	return folder && folder.changedRevision >= (file.changedRevision ?? 0)
-		? folder
-		: null;
+	if (folder && folder.changedRevision >= (file.changedRevision ?? 0)) {
+		return folder;
+	}
+	// A mixed folder grants authority for this child only, never its siblings.
+	if (
+		file.mutationSeq === undefined ||
+		file.baseRevision === undefined ||
+		file.changedRevision === undefined ||
+		file.deletedAt === undefined ||
+		!file.lastModifiedBy
+	) {
+		return null;
+	}
+	return {
+		path: parent,
+		deletedAt: file.deletedAt,
+		baseRevision: file.baseRevision,
+		changedRevision: file.changedRevision,
+		lastModifiedBy: file.lastModifiedBy,
+		mutationSeq: file.mutationSeq,
+	};
 }
 
 /**

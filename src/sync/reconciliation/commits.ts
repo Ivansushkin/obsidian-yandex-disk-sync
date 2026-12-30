@@ -169,16 +169,28 @@ export async function commitDeletionIntents(
 	result: SyncResult,
 	allowPublishedLocalDeletes = false,
 ): Promise<DeletionIntentResult | null> {
+	const resetDeletes = new Set(
+		operations.filter(
+			(operation) =>
+				operation.action === "delete_local" &&
+				operation.causalOrigin === "apply-canonical" &&
+				!operation.remoteMeta &&
+				!operation.folderTombstonePath &&
+				!deps.indexManager.getRemoteIndex().files[operation.path],
+		),
+	);
 	const publishedLocalDeletes =
-		allowPublishedLocalDeletes &&
+		(allowPublishedLocalDeletes ||
+			resetDeletes.size === operations.length) &&
 		!deps.indexManager.hasPendingCanonicalChanges() &&
 		!deps.indexManager.getMaintenance() &&
 		operations.every(
 			(operation) =>
 				operation.action === "delete_local" &&
 				!operation.remoteMeta &&
-				deps.indexManager.getRemoteIndex().files[operation.path]
-					?.deleted === true,
+				(resetDeletes.has(operation) ||
+					deps.indexManager.getRemoteIndex().files[operation.path]
+						?.deleted === true),
 		);
 	const unsafeFolderDeletes = operations.filter((operation) => {
 		if (!operation.folderTombstonePath) {
@@ -281,6 +293,17 @@ export async function commitDeletionIntents(
 			mutationSeq: mutation?.seq,
 			folderTombstonePath: operation.folderTombstonePath,
 		});
+		if (resetDeletes.has(operation)) {
+			deps.indexManager.enqueuePhysicalAction(
+				"delete-local",
+				operation.path,
+				{
+					origin: "force-reset",
+					baselineSha256: operation.localMeta?.sha256,
+				},
+			);
+			continue;
+		}
 		deps.indexManager.enqueuePhysicalAction(
 			operation.action === "delete_local"
 				? "delete-local"
@@ -294,6 +317,15 @@ export async function commitDeletionIntents(
 					? canonical?.changedRevision
 					: undefined,
 				expectedFingerprint: operation.remoteMeta?.remoteFingerprint,
+				// A migrated folder child needs the same content guard after a restart.
+				baselineSha256:
+					operation.action === "delete_local" &&
+					operation.folderTombstonePath &&
+					operation.localMeta?.sha256 ===
+						deps.indexManager.getLocalIndex()
+							.unverifiedHiddenPaths?.[operation.path]
+						? operation.localMeta?.sha256
+						: undefined,
 				origin: operation.folderTombstonePath
 					? "folder-delete"
 					: "exact-delete",
@@ -333,6 +365,16 @@ export function filterCommittedDeletions(
 	const canonicalFiles = deps.indexManager.getRemoteIndex().files;
 	return operations.filter((operation) => {
 		const canonical = canonicalFiles[operation.path];
+		if (
+			operation.action === "delete_local" &&
+			!canonical &&
+			deps.indexManager.getPendingPhysicalAction(
+				"delete-local",
+				operation.path,
+			)?.origin === "force-reset"
+		) {
+			return true;
+		}
 		if (!canonical?.deleted) {
 			return false;
 		}

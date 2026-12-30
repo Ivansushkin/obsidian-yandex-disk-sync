@@ -5,7 +5,7 @@ export class SettingsStatusNotice {
 	readonly element: HTMLElement;
 	private status: HTMLElement;
 	private messages: HTMLElement;
-	private timers = new Set<number>();
+	private active = new Map<string, { notice: HTMLElement; timer: number }>();
 
 	constructor(container: HTMLElement) {
 		this.element = container.createDiv({
@@ -38,27 +38,34 @@ export class SettingsStatusNotice {
 	}
 
 	show(message: string): void {
-		const notice = this.messages.createDiv({
-			cls: "yd-settings-notice",
-			attr: { role: "status" },
-			text: message,
-		});
 		const win = this.element.ownerDocument.defaultView;
-		if (win) {
-			const timer = win.setTimeout(() => {
-				notice.remove();
-				this.timers.delete(timer);
-			}, 5000);
-			this.timers.add(timer);
+		if (!win) {
+			return;
 		}
+		const previous = this.active.get(message);
+		if (previous) {
+			win.clearTimeout(previous.timer);
+		}
+		const notice =
+			previous?.notice ??
+			this.messages.createDiv({
+				cls: "yd-settings-notice",
+				attr: { role: "status" },
+				text: message,
+			});
+		const timer = win.setTimeout(() => {
+			notice.remove();
+			this.active.delete(message);
+		}, 5000);
+		this.active.set(message, { notice, timer });
 	}
 
 	hide(): void {
 		const win = this.element.ownerDocument.defaultView;
-		for (const timer of this.timers) {
+		for (const { timer } of this.active.values()) {
 			win?.clearTimeout(timer);
 		}
-		this.timers.clear();
+		this.active.clear();
 		this.element.remove();
 		this.messages.replaceChildren();
 		this.status.textContent = "";

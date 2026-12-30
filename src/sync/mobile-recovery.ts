@@ -103,7 +103,11 @@ export class MobileSyncRecovery {
 	private disposed = false;
 	private presentation = "";
 	private manualPromise: Promise<SyncResult | null> | null = null;
-	private resolveManual: ((result: SyncResult | null) => void) | null = null;
+	private manualAttempt: {
+		phase: "waiting" | "running" | "refreshing";
+		run: RecoveryPorts["runManual"];
+		resolve(result: SyncResult | null): void;
+	} | null = null;
 
 	constructor(private readonly ports: RecoveryPorts) {
 		this.clock = ports.clock ?? {
@@ -132,7 +136,9 @@ export class MobileSyncRecovery {
 	}
 
 	/** Keep one explicit manual request while an earlier native write settles. */
-	requestManual(): Promise<SyncResult | null> {
+	requestManual(
+		run: RecoveryPorts["runManual"] = () => this.ports.runManual(),
+	): Promise<SyncResult | null> {
 		this.refresh();
 		if (this.disposed || !this.ports.read().manualAllowed) {
 			return Promise.resolve(null);
@@ -140,13 +146,14 @@ export class MobileSyncRecovery {
 		if (this.manualPromise) {
 			return this.manualPromise;
 		}
-		this.manualPromise = new Promise((resolve) => {
-			this.resolveManual = resolve;
+		const promise = new Promise<SyncResult | null>((resolve) => {
+			this.manualAttempt = { resolve, run, phase: "waiting" };
 		});
+		this.manualPromise = promise;
 		this.clearAttempt();
 		this.schedule();
 		this.publish();
-		return this.manualPromise;
+		return promise;
 	}
 
 	/** A full already starting after this request may satisfy it after coherent persistence. */
@@ -251,11 +258,31 @@ export class MobileSyncRecovery {
 		this.stopHeartbeat();
 	}
 
+	/** Preserve the running caller only during synchronous publication of its renewed grant. */
+	publishTokenRefresh(publish: () => void): void {
+		this.refresh();
+		const attempt = this.manualAttempt;
+		if (attempt?.phase !== "running") {
+			publish();
+			return;
+		}
+		attempt.phase = "refreshing";
+		try {
+			publish();
+		} finally {
+			attempt.phase = "running";
+		}
+	}
+
 	private refresh(): void {
 		const state = this.ports.read();
-		if (state.generation !== this.generation || !state.manualAllowed) {
+		const changed = state.generation !== this.generation;
+		if (
+			!state.manualAllowed ||
+			(changed && this.manualAttempt?.phase !== "refreshing")
+		) {
 			this.cancel();
-		} else if (!state.enabled && this.enabled) {
+		} else if (changed || (!state.enabled && this.enabled)) {
 			this.cancelAutomatic();
 		}
 		if (!state.visible && this.visible) {
@@ -272,8 +299,8 @@ export class MobileSyncRecovery {
 
 	private cancel(): void {
 		this.cancelAutomatic();
-		this.resolveManual?.(null);
-		this.resolveManual = null;
+		this.manualAttempt?.resolve(null);
+		this.manualAttempt = null;
 		this.manualPromise = null;
 	}
 
@@ -354,9 +381,9 @@ export class MobileSyncRecovery {
 	private async attemptManual(): Promise<void> {
 		this.refresh();
 		const state = this.ports.read();
-		const resolve = this.resolveManual;
+		const attempt = this.manualAttempt;
 		if (
-			!resolve ||
+			!attempt ||
 			!state.manualAllowed ||
 			state.busy ||
 			state.native.writes > 0 ||
@@ -367,15 +394,16 @@ export class MobileSyncRecovery {
 		}
 		this.running = true;
 		let result: SyncResult | null = null;
+		attempt.phase = "running";
 		try {
-			result = await this.ports.runManual();
+			result = await attempt.run();
 		} catch {
 			result = null;
 		} finally {
-			if (this.resolveManual === resolve) {
-				this.resolveManual = null;
+			if (this.manualAttempt === attempt) {
+				this.manualAttempt = null;
 				this.manualPromise = null;
-				resolve(result);
+				attempt.resolve(result);
 			}
 			this.running = false;
 			this.refresh();

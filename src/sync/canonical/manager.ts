@@ -1,9 +1,9 @@
-import { isPreservedRawPath } from "../../crypto/replacement";
+import { freezeSelection, isPreservedRawPath } from "../../crypto/replacement";
 import {
 	ForceRecoveryPendingError,
 	type ForceRecovery,
 } from "../workflows/force-state";
-import { ConcurrentSyncChangeError } from "../../errors";
+import { ConcurrentSyncChangeError, isUploadPending } from "../../errors";
 /**
  * Synchronization index manager
  */
@@ -18,6 +18,7 @@ import { ForcePublication } from "./force-publication";
 
 import type {
 	SyncIndex,
+	UploadIntent,
 	LocalSyncState,
 	FileMetadata,
 	FolderTombstone,
@@ -37,7 +38,8 @@ import { VaultAdapter } from "../../api/vault-adapter";
 import {
 	PathAncestryIndex,
 	isProtectedPath,
-	isVaultTrashPath,
+	shouldInspectRawSyncDirectory,
+	shouldTraverseSyncDirectory,
 	isLegacyPluginDataPath,
 	isLegacyServicePathCollision,
 	isRootIndexLockPath,
@@ -65,8 +67,11 @@ import {
 import {
 	canApplyDestructiveFolderMutation,
 	classifyIndexFormat,
+	compactUploadIntents,
+	selectFolderDeleteTargets,
 } from "./mutation-rules";
 import { LocalOperationStore } from "../local/operation-store";
+import { UploadAttempts } from "../local/upload-attempts";
 import type { IndexSaveCallback, RemoteObservation } from "../contracts";
 import {
 	readRemoteStorageScope,
@@ -77,6 +82,7 @@ import {
 	cloneIndex,
 	isTargetRecoveryIndex,
 	sameIndexValue,
+	stableSerialize,
 } from "./transaction-rules";
 import {
 	type CanonicalCommitProof,
@@ -123,6 +129,10 @@ export interface CanonicalReadSession {
 	(
 		validate?: (observation: RemoteAuthorityObservation) => Promise<void>,
 	): Promise<SyncIndex>;
+	assertUnchanged(
+		expectedSignature: string,
+		validate: (observation: RemoteAuthorityObservation) => Promise<void>,
+	): Promise<void>;
 	load(allowEpochAdoption?: boolean): Promise<SyncIndex>;
 	assertCurrent(): void;
 	close(): void;
@@ -203,6 +213,7 @@ export class IndexManager {
 	private localState: LocalSyncState;
 	private remoteIndex: SyncIndex;
 	private loadedRemoteIndex: SyncIndex;
+	readonly uploadAttempts = new UploadAttempts();
 	private saveChain: Promise<void> = Promise.resolve();
 
 	private allowLegacyWriteOnce = false;
@@ -217,6 +228,12 @@ export class IndexManager {
 	private transitionIndexWriteService: EncryptionCodec | null | undefined;
 	private physicalRewriteOnNextSave = false;
 	private encryptionReplacementCommit = false;
+	private checkDirectWrite?: () => Promise<void>;
+	private ownedIndexFingerprint?: string;
+
+	get uploadStore(): LocalOperationStore {
+		return this.operationStore;
+	}
 	private forceScope: {
 		remotePath: string;
 		rootResourceId: string | null;
@@ -295,6 +312,7 @@ export class IndexManager {
 				throw new StorageScopeError("Force remote path changed");
 			}
 			if (this.forceScope.direct) {
+				await this.checkDirectWrite?.();
 				return;
 			}
 			const root = await this.yandexClient.getResource(
@@ -342,24 +360,101 @@ export class IndexManager {
 			direct?: { format: "direct-v1" };
 		},
 		body: () => Promise<T>,
+		checkWrite?: () => Promise<void>,
 	): Promise<T> {
 		if (this.forceScope) {
 			throw new Error("Nested Force replacement is not allowed");
 		}
 		this.forceScope = scope;
+		this.checkDirectWrite = checkWrite;
 		try {
 			return await body();
 		} finally {
 			this.forceScope = null;
+			this.checkDirectWrite = undefined;
+			this.ownedIndexFingerprint = undefined;
 		}
+	}
+
+	/** Only a stable, matching intermediate publication permits continued replacement. */
+	async inspectDirectForceOwner(
+		state: ForceRecovery,
+		codec: EncryptionCodec | null,
+		assertActive: () => void,
+	): Promise<"owned" | "foreign" | "unknown"> {
+		assertActive();
+		const root = await this.yandexClient.getResource(
+			state.remotePath,
+			1,
+			0,
+			true,
+		);
+		if (!root || root.type !== "dir" || !root.resource_id) {
+			return "unknown";
+		}
+		if (root.resource_id !== state.rootResourceId) {
+			return "foreign";
+		}
+		const path = this.getRemoteIndexPath();
+		const resource = await this.yandexClient.getResource(path, 1, 0, true);
+		assertActive();
+		if (!resource || resource.type !== "file") {
+			return "unknown";
+		}
+		if (
+			this.forceScope === state &&
+			isHashStableContentFingerprint(this.ownedIndexFingerprint) &&
+			matchesStableContentFingerprint(
+				this.ownedIndexFingerprint,
+				resource,
+			)
+		) {
+			return "owned";
+		}
+		const snapshot = await this.yandexClient.downloadStableRawFile(
+			path,
+			resource,
+		);
+		if (!snapshot) {
+			return "unknown";
+		}
+		const { index } = await this.decodeIndexSnapshot(
+			snapshot.raw,
+			false,
+			codec,
+		);
+		assertActive();
+		const marker = index.maintenance;
+		if (
+			index.epoch !== state.epoch ||
+			marker?.kind !== "force" ||
+			marker.id !== state.id ||
+			marker.initiatedBy !== this.settings.deviceId ||
+			marker.direction !== state.direction ||
+			!sameIndexValue(marker.target, state.target) ||
+			marker.phase !== "applying" ||
+			index.revision !== 1
+		) {
+			return "foreign";
+		}
+		if (this.forceScope === state) {
+			this.ownedIndexFingerprint = snapshot.fingerprint;
+		}
+		return "owned";
 	}
 
 	/** Publish only new Force bytes directly; old canonical authority is deliberately ignored. */
 	async publishDirectForceCanonical(
 		index: SyncIndex,
 		codec: EncryptionCodec | null,
-		reset = false,
+		reset:
+			| false
+			| {
+					deleteExisting: boolean;
+					revalidate?: () => Promise<void>;
+			  } = false,
 		beforeFinalPut?: () => Promise<void>,
+		confirmPublication?: () => Promise<boolean>,
 	): Promise<{ epoch: string; revision: number; canonicalSha256: string }> {
 		if (!this.forceScope?.direct) {
 			throw new Error(
@@ -378,8 +473,22 @@ export class IndexManager {
 		const raw = codec ? await codec.encrypt(plain) : plain;
 		const canonicalSha256 = await computeSha256(raw);
 		const path = this.getRemoteIndexPath();
-		if (reset) {
-			await this.yandexClient.deleteResource(path, true, true);
+		if (reset && reset.deleteExisting) {
+			let attempted = false;
+			await this.yandexClient.deleteResource(
+				path,
+				true,
+				true,
+				async () => {
+					if (attempted) {
+						throw new ForceRecoveryPendingError(
+							"Cannot replay the initial Force reset",
+						);
+					}
+					attempted = true;
+					await reset.revalidate?.();
+				},
+			);
 		}
 		let uploadError: unknown;
 		let admitted = !beforeFinalPut;
@@ -392,18 +501,23 @@ export class IndexManager {
 						await beforeFinalPut();
 						admitted = true;
 					},
+					true,
+					confirmPublication,
 				);
 			} else {
-				await this.yandexClient.uploadFile(
+				await this.yandexClient.uploadRawFileOnce(
 					path,
 					raw,
-					false,
-					true,
-					true,
+					async () => {
+						if (reset && !reset.deleteExisting) {
+							await reset.revalidate?.();
+						}
+					},
+					!reset,
 				);
 			}
 		} catch (error) {
-			if (!admitted) {
+			if (isUploadPending(error) || !admitted) {
 				throw error;
 			}
 			uploadError = error;
@@ -419,6 +533,9 @@ export class IndexManager {
 						"Direct Force canonical publication was not confirmed",
 					);
 		}
+		this.ownedIndexFingerprint = index.maintenance
+			? snapshot.fingerprint
+			: undefined;
 		this.remoteIndex = cloneIndex(index);
 		this.loadedRemoteIndex = cloneIndex(index);
 		return {
@@ -590,13 +707,15 @@ export class IndexManager {
 	resetLocalStorageHistory(): void {
 		if (
 			this.getPendingMutations().length ||
-			this.getPendingPhysicalActions().length
+			this.getPendingPhysicalActions().length ||
+			this.uploadStore.hasPendingUploads()
 		) {
 			throw new StorageScopeError(
 				"Pending operations must be resolved in their original storage",
 			);
 		}
 		this.localState = createEmptyLocalState(this.settings.deviceId);
+		this.uploadAttempts.reset(this.localState);
 		this.operationStore.loadMutations([], 1);
 	}
 
@@ -796,6 +915,7 @@ export class IndexManager {
 	/** Allow one full reconciliation to commit against a replacement epoch. */
 	beginEpochAdoption(epoch: string, resetQueues = true): void {
 		this.epochAdoptionTarget = epoch;
+		this.uploadAttempts.reset(this.localState, epoch);
 		if (!resetQueues) {
 			return;
 		}
@@ -814,10 +934,7 @@ export class IndexManager {
 	/** Capture local causal state so a failed adoption can be retried safely. */
 	captureLocalCausalState(): LocalCausalSnapshot {
 		return {
-			state: {
-				...this.cloneValue(this.localState),
-				nextMutationSeq: this.operationStore.getNextMutationSeq(),
-			},
+			state: this.cloneValue(this.getLocalIndexData()),
 			mutations: this.operationStore.getMutations(),
 			physicalActions: this.operationStore.getPhysicalActions(),
 		};
@@ -826,6 +943,11 @@ export class IndexManager {
 	/** Restore the previous device baseline after an unsuccessful adoption. */
 	restoreLocalCausalState(snapshot: LocalCausalSnapshot): void {
 		this.localState = this.cloneValue(snapshot.state);
+		this.uploadAttempts.restore(
+			this.localState,
+			this.localState.uploadRetirements,
+		);
+		delete this.localState.uploadRetirements;
 		this.localState.files = protectRecord(this.localState.files);
 		this.localState.folderTombstones = protectRecord(
 			this.localState.folderTombstones,
@@ -839,12 +961,10 @@ export class IndexManager {
 
 	/** Capture selection without reading remote payloads or changing local bytes. */
 	getEncryptionReplacementScope(): import("../../types").EncryptionReplacementScope {
-		return {
-			syncPatterns: [...this.settings.syncPatterns],
-			excludePatterns: [...this.settings.excludePatterns],
-			syncDotObsidian: this.settings.syncDotObsidian,
-			configDir: this.vaultAdapter.vault.configDir,
-		};
+		return freezeSelection(
+			this.settings,
+			this.vaultAdapter.vault.configDir,
+		);
 	}
 
 	/** Only an owned transition can replace causal history at the target commit. */
@@ -923,6 +1043,7 @@ export class IndexManager {
 	/** Include unpublished causal and maintenance work when comparing desired and loaded canonical JSON. */
 	hasPendingCanonicalChanges(): boolean {
 		return (
+			this.hasUploadRetirements() ||
 			this.getPendingMutations().length > 0 ||
 			this.completedMoveIds.size > 0 ||
 			this.replaceRemoteOnNextSave ||
@@ -949,20 +1070,24 @@ export class IndexManager {
 		const local = this.localState;
 		const files = createSafeRecord<FileMetadata>();
 		const adopting = this.epochAdoptionTarget === this.remoteIndex.epoch;
-		const baselines = adopting ? this.remoteIndex.files : local.files;
+		const baselines = local.files;
 		for (const [path, baseline] of Object.entries(baselines)) {
+			if (!this.vaultAdapter.shouldSync(path)) {
+				if (!adopting) {
+					setRecordValue(files, path, { ...baseline });
+				}
+				continue;
+			}
 			const canonical = this.remoteIndex.files[path];
+			if (adopting && !canonical) {
+				continue;
+			}
 			if (!canonical) {
 				setRecordValue(files, path, { ...baseline });
 				continue;
 			}
-			const previous = local.files[path];
 			setRecordValue(files, path, {
 				...baseline,
-				mtime:
-					adopting && previous?.sha256 === canonical.sha256
-						? previous.mtime
-						: baseline.mtime,
 				sha256: canonical.sha256,
 				size: canonical.size,
 				syncedAt: canonical.syncedAt,
@@ -978,6 +1103,20 @@ export class IndexManager {
 			});
 		}
 		const state: RemoteObservation["state"] = {
+			...(local.unverifiedHiddenPaths
+				? {
+						unverifiedHiddenPaths: adopting
+							? {}
+							: Object.fromEntries(
+									Object.entries(
+										local.unverifiedHiddenPaths,
+									).filter(
+										([path]) =>
+											!this.vaultAdapter.shouldSync(path),
+									),
+								),
+					}
+				: {}),
 			files,
 			observedEpoch: this.remoteIndex.epoch,
 			observedRevision: this.remoteIndex.revision,
@@ -1011,6 +1150,10 @@ export class IndexManager {
 	 */
 	private finalizeForceEpoch(index: SyncIndex): void {
 		this.operationStore.resetForEpoch(index.epoch);
+		this.uploadAttempts.reset(this.localState, index.epoch);
+		if (this.localState.observedEpoch !== index.epoch) {
+			delete this.localState.unverifiedHiddenPaths;
+		}
 		this.localState.observedEpoch = index.epoch;
 		this.localState.observedRevision = index.revision;
 		this.localState.files = protectRecord(this.cloneValue(index.files));
@@ -1026,6 +1169,14 @@ export class IndexManager {
 		if (data && typeof data.observedRevision === "number") {
 			this.localState = {
 				remoteScope: data.remoteScope ?? null,
+				...(data.unverifiedHiddenPaths &&
+				Object.keys(data.unverifiedHiddenPaths).length
+					? {
+							unverifiedHiddenPaths: {
+								...data.unverifiedHiddenPaths,
+							},
+						}
+					: {}),
 				deviceId: this.settings.deviceId,
 				observedEpoch:
 					typeof data.observedEpoch === "string"
@@ -1047,6 +1198,7 @@ export class IndexManager {
 		} else {
 			this.localState = createEmptyLocalState(this.settings.deviceId);
 		}
+		this.uploadAttempts.restore(this.localState, data?.uploadRetirements);
 	}
 
 	/**
@@ -1074,8 +1226,10 @@ export class IndexManager {
 	 * Get local index data for saving
 	 */
 	getLocalIndexData(): LocalSyncState {
+		const uploadRetirements = this.uploadAttempts.snapshot(this.localState);
 		return {
 			...this.localState,
+			...(uploadRetirements ? { uploadRetirements } : {}),
 			nextMutationSeq: this.operationStore.getNextMutationSeq(),
 		};
 	}
@@ -1098,11 +1252,17 @@ export class IndexManager {
 	loadPendingPhysicalActions(
 		actions: PendingPhysicalAction[] | undefined,
 	): void {
+		// A receiving device can stop after local removal but before observing the replacement epoch.
 		this.operationStore.loadPhysicalActions(
 			actions?.filter(
 				(action) =>
 					typeof action.epoch === "string" &&
-					action.epoch === this.localState.observedEpoch,
+					(action.epoch === this.localState.observedEpoch ||
+						(this.localState.observedEpoch !== null &&
+							action.type === "delete-local" &&
+							action.origin === "force-reset" &&
+							typeof action.baselineSha256 === "string" &&
+							/^[0-9a-f]{64}$/.test(action.baselineSha256))),
 			),
 		);
 	}
@@ -1207,10 +1367,13 @@ export class IndexManager {
 	}
 
 	/**
-	 * Reuse a put sequence as a watermark-only full-sync settlement.
+	 * Keep a superseded file operation's FIFO slot for watermark-only settlement.
 	 */
-	replacePendingPutWithNoop(id: string): PendingMutation | undefined {
-		return this.operationStore.replacePutWithNoop(id);
+	replacePendingFileMutationWithNoop(
+		id: string,
+		type: "put" | "delete-file" = "put",
+	): PendingMutation | undefined {
+		return this.operationStore.replaceWithNoop(id, type);
 	}
 
 	consumeRejectedPuts(): Array<{
@@ -1230,13 +1393,22 @@ export class IndexManager {
 	replayPendingMutations(): {
 		confirmedMutations: boolean;
 		replayedFolderChildren: Set<string>;
+		replayedFolderIds: Set<string>;
 	} {
 		const before = this.getPendingMutations().length;
 		this.confirmAppliedMutations();
 		const replayedFolderChildren = new Set<string>();
+		const replayedFolderIds = new Set<string>();
 		let ancestry: PathAncestryIndex | undefined;
 		for (const mutation of this.getPendingMutations()) {
 			if (mutation.type === "delete-file") {
+				if (!this.vaultAdapter.shouldSync(mutation.path)) {
+					this.operationStore.replaceWithNoop(
+						mutation.id,
+						mutation.type,
+					);
+					continue;
+				}
 				this.markLocalFileDeleted(
 					mutation.path,
 					undefined,
@@ -1253,27 +1425,65 @@ export class IndexManager {
 				continue;
 			}
 			if (mutation.type === "delete-folder") {
-				this.markFolderDeleted(
-					mutation.path,
-					mutation.createdAt,
-					mutation.baseRevision,
-					mutation.seq,
-				);
-				const prefix = `${mutation.path.replace(/\/+$/, "")}/`;
+				const root = mutation.path.replace(/\/+$/, "");
 				ancestry ??= new PathAncestryIndex([
 					...Object.keys(this.localState.files),
 					...Object.keys(this.remoteIndex.files),
+					...Object.keys(this.localState.unverifiedHiddenPaths ?? {}),
 				]);
-				for (const path of ancestry.get(
-					mutation.path.replace(/\/+$/, ""),
-				) ?? []) {
+				const children = ancestry.get(root) ?? new Set<string>();
+				if (
+					!shouldTraverseSyncDirectory(
+						root,
+						this.settings.syncPatterns,
+						this.settings.excludePatterns,
+						this.settings.syncHiddenFiles,
+						this.vaultAdapter.vault.configDir,
+						this.settings.hiddenPatternMode === "explicit",
+					)
+				) {
+					// The folder itself is outside the configured scope.
+					this.operationStore.replaceWithNoop(
+						mutation.id,
+						mutation.type,
+					);
+					continue;
+				}
+				// Earlier queued deletes may already have changed the working index.
+				const { selected, mixed } = selectFolderDeleteTargets(
+					this.loadedRemoteIndex.files,
+					root,
+					children,
+					(path) => this.vaultAdapter.shouldSync(path),
+				);
+				if (selected.length === 0) {
+					this.operationStore.replaceWithNoop(
+						mutation.id,
+						mutation.type,
+					);
+					continue;
+				}
+				replayedFolderIds.add(mutation.id);
+				if (!mixed) {
+					this.markFolderDeleted(
+						mutation.path,
+						mutation.createdAt,
+						mutation.baseRevision,
+						mutation.seq,
+					);
+				}
+				for (const path of selected) {
 					const current = this.remoteIndex.files[path];
-					if (!path.startsWith(prefix) || current?.deleted) {
+					if (!current || current.deleted) {
 						continue;
 					}
 					replayedFolderChildren.add(path);
+					this.markLocalFileDeleted(
+						path,
+						mutation.path,
+						mutation.seq,
+					);
 					if (
-						current &&
 						!canApplyDestructiveFolderMutation(
 							current,
 							mutation.baseRevision ?? 0,
@@ -1283,11 +1493,6 @@ export class IndexManager {
 					) {
 						continue;
 					}
-					this.markLocalFileDeleted(
-						path,
-						mutation.path,
-						mutation.seq,
-					);
 					this.markRemoteFileDeleted(
 						path,
 						mutation.path,
@@ -1301,6 +1506,7 @@ export class IndexManager {
 		return {
 			confirmedMutations: before !== this.getPendingMutations().length,
 			replayedFolderChildren,
+			replayedFolderIds,
 		};
 	}
 
@@ -1385,9 +1591,12 @@ export class IndexManager {
 	/**
 	 * Build a complete local snapshot; unreadable files must never imply absence.
 	 */
-	async buildLocalIndex(): Promise<Map<string, FileMetadata>> {
+	async buildLocalIndex(
+		unavailable?: Map<string, unknown>,
+	): Promise<Map<string, FileMetadata>> {
 		logger.info("Building local index...");
-		const metadata = await this.vaultAdapter.getAllFileMetadata(true);
+		const metadata =
+			await this.vaultAdapter.getAllFileMetadata(unavailable);
 		logger.info(`Found ${metadata.size} files for synchronization`);
 		return metadata;
 	}
@@ -1483,6 +1692,8 @@ export class IndexManager {
 			this.assertEpochCompatible(index);
 		}
 		this.assertMaintenanceCompatible(index);
+		this.uploadAttempts.finishUnused();
+		this.uploadAttempts.observe(this.localState, index);
 		logger.info(
 			`Loaded remote index revision ${index.revision}: ${Object.keys(index.files).length} files`,
 		);
@@ -1564,13 +1775,14 @@ export class IndexManager {
 			assertConfiguration();
 			return listing;
 		};
-		const readPresent = async (
+		// Only the session owns this snapshot. Never expose its index to a caller.
+		const readSnapshot = async (
 			service: EncryptionCodec | null | undefined,
 			validate: (
 				observation: RemoteAuthorityObservation,
 			) => Promise<void> = async () => {},
 			readOnly = readOnlyCanonical,
-		): Promise<SyncIndex | null> => {
+		): Promise<IndexFileSnapshot | null> => {
 			assertConfiguration();
 			const listing = readOnly ? await observe(validate) : undefined;
 			const resource = listing?.resources.find(
@@ -1657,8 +1869,40 @@ export class IndexManager {
 				snapshot = { ...snapshot, ...decoded };
 				snapshotService = service;
 			}
-			return cloneIndex(snapshot.index);
+			return snapshot;
 		};
+		const readPresent = async (
+			...args: Parameters<typeof readSnapshot>
+		) => {
+			const current = await readSnapshot(...args);
+			assertConfiguration();
+			return current ? cloneIndex(current.index) : null;
+		};
+		// A new download or codec creates a new object, even at the same epoch and revision.
+		const signatures = new WeakMap<IndexFileSnapshot, string>();
+		const assertUnchanged: CanonicalReadSession["assertUnchanged"] = (
+			expected,
+			validate,
+		) =>
+			enqueue(async () => {
+				const current = await readSnapshot(undefined, validate);
+				assertConfiguration();
+				if (!current) {
+					throw new RemoteIndexConcurrentModificationError(
+						"Canonical index is missing",
+					);
+				}
+				let actual = signatures.get(current);
+				if (actual === undefined) {
+					actual = stableSerialize(current.index);
+					signatures.set(current, actual);
+				}
+				if (actual !== expected) {
+					throw new Error(
+						"Canonical changed during initial remote receive; retry required",
+					);
+				}
+			});
 		const read = (
 			validate?: (
 				observation: RemoteAuthorityObservation,
@@ -1674,6 +1918,7 @@ export class IndexManager {
 				return index;
 			});
 		return Object.assign(read, {
+			assertUnchanged,
 			inspectServices: () =>
 				enqueue(async () => {
 					const listing = await observe(async () => {});
@@ -2052,14 +2297,79 @@ export class IndexManager {
 		delete this.remoteIndex.maintenance;
 	}
 
-	/**
-	 * Save remote index; optional authority validation runs on the acquired lock before reduction.
-	 */
+	/** Publish one batch of overwrite identities without publishing pending local changes. */
+	async reserveUploads(
+		items: readonly { path: string; sha256?: string; seq: number }[],
+	): Promise<void> {
+		const intents: UploadIntent[] = [];
+		for (const { path, sha256, seq } of items) {
+			const file = this.loadedRemoteIndex.files[path];
+			if (
+				!sha256 ||
+				!file ||
+				file.deleted ||
+				this.remoteIndex.maintenance
+			) {
+				continue;
+			}
+			intents.push({
+				id: crypto.randomUUID(),
+				path,
+				sha256,
+				revision: file.changedRevision ?? 0,
+				deviceId: this.settings.deviceId,
+				seq,
+			});
+		}
+		// The canonical lock PUT journals a coherent snapshot before publishing these IDs.
+		this.uploadAttempts.prepare(
+			this.localState,
+			this.remoteIndex.epoch,
+			intents,
+		);
+		if (!intents.length) {
+			return;
+		}
+		try {
+			await this.saveRemoteIndex(undefined, intents);
+		} catch (error) {
+			this.uploadAttempts.finishUnused();
+			throw error;
+		}
+	}
+
+	/** Include cleanup-only sessions in the normal guarded commit path. */
+	hasUploadRetirements(): boolean {
+		const index = this.remoteIndex;
+		return (
+			!index.maintenance &&
+			!!index.uploadIntents?.some(
+				(item) =>
+					this.settings.deviceId === item.deviceId &&
+					this.uploadAttempts.canRetire(
+						this.localState,
+						index.epoch,
+						item,
+						index.files[item.path],
+					),
+			)
+		);
+	}
+
+	canRetireUpload(epoch: string, item: UploadIntent): boolean {
+		return (
+			this.settings.deviceId === item.deviceId &&
+			this.uploadAttempts.canRetire(this.localState, epoch, item)
+		);
+	}
+
+	/** Save the index under the canonical lock. */
 	async saveRemoteIndex(
 		assertLatest?: LockedCanonicalCheck,
+		intents?: UploadIntent[],
 	): Promise<CanonicalCommitProof> {
 		const save = this.saveChain.then(() =>
-			this.saveRemoteIndexWithRetry(assertLatest),
+			this.saveRemoteIndexWithRetry(assertLatest, intents),
 		);
 		this.saveChain = save.then(
 			() => undefined,
@@ -2070,6 +2380,7 @@ export class IndexManager {
 
 	private async saveRemoteIndexWithRetry(
 		assertLatest?: LockedCanonicalCheck,
+		intents?: UploadIntent[],
 	): Promise<CanonicalCommitProof> {
 		return await commitCanonicalIndex({
 			client: this.yandexClient,
@@ -2135,10 +2446,54 @@ export class IndexManager {
 						assertOwnership,
 					);
 				}
+				if (intents) {
+					const latest = args[0].index;
+					if (
+						latest.epoch !== this.remoteIndex.epoch ||
+						latest.maintenance ||
+						intents.some((item) => {
+							const file = latest.files[item.path];
+							return (
+								!file ||
+								file.deleted ||
+								(file.sha256 !== item.sha256 &&
+									(file.sha256 !==
+										this.loadedRemoteIndex.files[item.path]
+											?.sha256 ||
+										(file.changedRevision ?? 0) !==
+											item.revision))
+							);
+						})
+					) {
+						throw new RemoteIndexConcurrentModificationError(
+							"Upload selection changed before dispatch",
+						);
+					}
+					const merged = cloneIndex(latest);
+					const prior =
+						merged.uploadIntents?.filter(
+							(item) => !this.canRetireUpload(latest.epoch, item),
+						) ?? [];
+					const known = new Set(prior.map((entry) => entry.id));
+					const added = intents.filter(
+						(entry) => !known.has(entry.id),
+					);
+					if (added.length) {
+						merged.uploadIntents = compactUploadIntents(
+							prior.concat(added),
+						);
+						merged.revision++;
+					}
+					return { latest, merged };
+				}
 				return this.reduceLockedIndex(...args);
 			},
-			acceptCommit: (index, proof) =>
-				this.finalizeCommittedTransaction(index, proof),
+			acceptCommit: async (index, proof) => {
+				this.uploadAttempts.observe(this.localState, index);
+				if (!intents) {
+					await this.finalizeCommittedTransaction(index, proof);
+				}
+			},
 		});
 	}
 
@@ -2204,15 +2559,38 @@ export class IndexManager {
 			baseRevision: this.loadedRemoteIndex.revision,
 			mode,
 			completedMoveIds: new Set(this.completedMoveIds),
-			putBaselines: this.operationStore
-				.getMutations()
-				.map(({ type, path, baselineSha256 }) => ({
-					type,
-					path,
-					baselineSha256,
-				})),
+			pendingMutations: this.operationStore.getMutations(),
 		});
 		const merged = result.index;
+		if (
+			merged.uploadIntents &&
+			(mode.kind === "normal" || mode.kind === "physical-rewrite") &&
+			!merged.maintenance
+		) {
+			const rejected = new Set(
+				result.rejectedPuts.map((put) => put.path),
+			);
+			const remaining = merged.uploadIntents.filter(
+				(item) =>
+					this.settings.deviceId !== item.deviceId ||
+					!this.uploadAttempts.canRetire(
+						this.localState,
+						merged.epoch,
+						item,
+						rejected.has(item.path)
+							? undefined
+							: merged.files[item.path],
+					),
+			);
+			if (remaining.length !== merged.uploadIntents.length) {
+				if (remaining.length) {
+					merged.uploadIntents = remaining;
+				} else {
+					delete merged.uploadIntents;
+				}
+				merged.revision = latest.revision + 1;
+			}
+		}
 		this.rejectedPuts = result.rejectedPuts;
 		for (const diagnostic of result.diagnostics) {
 			logger.debug("File mutation reduced without logical write", {
@@ -2342,7 +2720,12 @@ export class IndexManager {
 			if (!live) {
 				continue;
 			}
-			if (typeof live.remoteMtime !== "number") {
+			// A late PUT can replace the body before this batched observation.
+			if (
+				typeof live.remoteMtime !== "number" ||
+				!live.sha256 ||
+				live.sha256 !== meta.remoteFingerprint
+			) {
 				continue;
 			}
 			setRecordValue(this.remoteIndex.files, path, {
@@ -2499,10 +2882,16 @@ export class IndexManager {
 			this.settings.maxConcurrency,
 			false,
 			(path, type) =>
-				!isVaultTrashPath(
+				type === "file" ||
+				shouldInspectRawSyncDirectory(
 					toLocalPath(path, this.settings.remotePath),
-				) &&
-				(type === "file" || !isProtectedPath(path)),
+					this.settings.syncPatterns,
+					this.settings.excludePatterns,
+					this.settings.syncHiddenFiles,
+					this.vaultAdapter.vault.configDir,
+					this.yandexClient.hasEncryptionService(),
+					this.settings.hiddenPatternMode === "explicit",
+				),
 			true,
 			directoryPages
 				? (path, pages) => {

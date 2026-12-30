@@ -1,3 +1,5 @@
+import { YandexApiError } from "../../errors";
+import { sameIndexValue } from "../canonical/transaction-rules";
 import { VaultAdapter } from "../../api/vault-adapter";
 import { t } from "../../i18n";
 import type {
@@ -9,16 +11,13 @@ import type {
 	YandexDiskSyncSettings,
 } from "../../types";
 import { computeSha256 } from "../../utils/hash-utils";
+import { matchesPhysicalContentHash } from "../../utils/resource-fingerprint";
 import { logger, shortenDiagnosticValue } from "../../utils/logger";
 import { runWithConcurrencySettled } from "../../utils/semaphore";
 import { joinPath } from "../../utils/path-utils";
 import {
-	getStableContentFingerprint,
-	isHashStableContentFingerprint,
-	matchesStableContentFingerprint,
-} from "../../utils/resource-fingerprint";
-import {
 	IndexManager,
+	RemoteIndexConcurrentModificationError,
 	type RemoteAuthorityObservation,
 } from "../canonical/manager";
 import type { IndexSaveCallback, SyncGuardResult } from "../contracts";
@@ -390,6 +389,12 @@ export async function reconcileRealtimeBatch(
 		return batchResult;
 	}
 	deps.realtimeGuardValidationToken = validationToken;
+	// A restarted watcher may have a durable baseline but no in-memory canonical.
+	const observed = deps.indexManager.getLocalIndex().observedEpoch;
+	if (observed && !deps.indexManager.getRemoteIndex().deviceId) {
+		await deps.indexManager.loadRemoteIndex();
+		deps.assertCurrent?.();
+	}
 	deps.setSyncPhase("applying", t("status.op.applying_realtime"), {
 		completed: 0,
 		total: events.length,
@@ -472,20 +477,84 @@ export async function reconcileRealtimeBatch(
 	return batchResult;
 }
 
+/** Keep an exact deletion tied to its original FIFO identity through full settlement. */
+function deferExactDelete(result: RealtimeBatchResult, id: string): void {
+	result.requiresFullSync = "reconcile-delete";
+	(result.deferredDeleteIds ??= []).push(id);
+}
+
+/** Bind the deletion baseline and physical authority to the same FIFO mutation. */
+export function stageRealtimeDeletion(
+	index: IndexManager,
+	path: string,
+	mutation: PendingMutation,
+): void {
+	index.markLocalFileDeleted(path, undefined, mutation.seq);
+	index.markRemoteFileDeleted(
+		path,
+		undefined,
+		mutation.baseRevision ?? 0,
+		mutation.seq,
+	);
+	index.enqueuePhysicalAction("delete-remote", path, {
+		canonicalRevision: index.getRemoteIndex().revision + 1,
+		expectedFingerprint:
+			index.getRemoteIndex().files[path]?.remoteFingerprint,
+		origin: "exact-delete",
+	});
+}
+
 /** Commit and repair a bounded prefix before its snapshots can be released. */
 async function applyPreparedRealtimeWindow(
 	deps: Dependencies,
 	prepared: PreparedRealtimeItem[],
 	batchResult: RealtimeBatchResult,
 ): Promise<RealtimeBatchResult> {
-	if (deps.indexSaveCallback) {
-		await deps.indexSaveCallback();
+	// A recovered transport receipt may leave a logical PUT at the head of the FIFO.
+	// Full sync replays these durable deletes together with the predecessor.
+	if (
+		prepared.length &&
+		prepared.every((item) => item.action === "delete") &&
+		deps.indexManager
+			.getPendingMutations()
+			.some(
+				(mutation) =>
+					mutation.type === "put" &&
+					prepared.some((item) => mutation.seq < item.mutation.seq),
+			)
+	) {
+		for (const item of prepared) {
+			const event = item.event!;
+			event.mutationId = item.mutation.id;
+			event.mutationSeq = item.mutation.seq;
+			event.epoch = item.mutation.epoch;
+			deferExactDelete(batchResult, event.id);
+		}
+		await deps.indexSaveCallback?.();
+		return batchResult;
 	}
-
-	if (prepared.length === 0) {
+	await deps.indexSaveCallback?.();
+	if (!prepared.length) {
 		return batchResult;
 	}
 
+	try {
+		await deps.indexManager.reserveUploads?.(
+			prepared
+				.filter((item) => item.action === "upload")
+				.map((item) => item.mutation),
+		);
+	} catch (error) {
+		batchResult.retry.push(...prepared.map((item) => item.id));
+		if (error instanceof RemoteIndexConcurrentModificationError) {
+			batchResult.requiresFullSync = "reconcile-upload";
+		}
+		batchResult.retryFailure = createSyncFailure(error, {
+			stage: "realtime-file",
+			action: "write",
+		}).summary;
+		return batchResult;
+	}
 	const ready: typeof prepared = [];
 	const accepted: typeof prepared = [];
 	for (let index = 0; index < prepared.length; index++) {
@@ -508,7 +577,7 @@ async function applyPreparedRealtimeWindow(
 						item.snapshot!,
 						false,
 						true,
-						async () => {
+						async (stage) => {
 							let validated = false;
 							const validate = async (
 								observation?: RemoteAuthorityObservation,
@@ -543,8 +612,31 @@ async function applyPreparedRealtimeWindow(
 									"Realtime upload lost its epoch authority",
 								);
 							}
+							if (
+								(!sameIndexValue(
+									current.files[item.path],
+									source,
+								) &&
+									(current.files[item.path]?.deleted ||
+										current.files[item.path]?.sha256 !==
+											item.snapshot!.sha256)) ||
+								(stage !== "preflight" &&
+									(await hasDisputedTarget(
+										deps,
+										current,
+										item.path,
+									)))
+							) {
+								batchResult.requiresFullSync =
+									"reconcile-upload";
+								throw new RemoteIndexConcurrentModificationError(
+									"Reconcile disputed content before realtime upload",
+								);
+							}
 							deps.assertCurrent?.();
 						},
+						undefined,
+						Boolean(source && !source.deleted),
 					);
 				if (
 					isUploadHandedOffToRename(item.event) &&
@@ -554,32 +646,21 @@ async function applyPreparedRealtimeWindow(
 					continue;
 				}
 			} else if (item.action === "delete") {
-				deps.indexManager.markLocalFileDeleted(
+				stageRealtimeDeletion(
+					deps.indexManager,
 					item.path,
-					undefined,
-					item.mutation.seq,
-				);
-				deps.indexManager.markRemoteFileDeleted(
-					item.path,
-					undefined,
-					item.mutation.baseRevision ?? 0,
-					item.mutation.seq,
-				);
-				deps.indexManager.enqueuePhysicalAction(
-					"delete-remote",
-					item.path,
-					{
-						canonicalRevision:
-							deps.indexManager.getRemoteIndex().revision + 1,
-						expectedFingerprint:
-							deps.indexManager.getRemoteIndex().files[item.path]
-								?.remoteFingerprint,
-						origin: "exact-delete",
-					},
+					item.mutation,
 				);
 			}
 			ready.push(item);
 		} catch (e) {
+			if (
+				item.action === "upload" &&
+				e instanceof YandexApiError &&
+				e.status === 409
+			) {
+				batchResult.requiresFullSync = "reconcile-upload";
+			}
 			logger.error(`Realtime batch stopped at ${item.path}:`, {
 				eventId: item.id,
 				error: e,
@@ -595,6 +676,8 @@ async function applyPreparedRealtimeWindow(
 			break;
 		}
 	}
+	// No more bodies in this window can claim the unused suffix.
+	deps.indexManager.uploadAttempts?.finishUnused();
 	if (ready.length === 0) {
 		return batchResult;
 	}
@@ -715,7 +798,7 @@ async function confirmUnchangedUpload(
 	event: RealtimeFileEvent,
 	sha256: string,
 	recordDecision: (reason: string) => void,
-): Promise<UploadCausalReceipt | null> {
+): Promise<UploadCausalReceipt | "disputed" | null> {
 	const baseline = deps.indexManager.getLocalIndex().files[event.path];
 	const skip = (reason: string) => {
 		recordDecision(reason);
@@ -764,21 +847,9 @@ async function confirmUnchangedUpload(
 	if (!matches(canonical)) {
 		return skip("canonical-identity-differs");
 	}
-	const client = deps.fileOperations.yandexClient;
-	const remotePath = joinPath(deps.settings.remotePath, event.path);
-	const resource = await client.getLogicalResource(remotePath);
-	const fingerprint = getStableContentFingerprint(resource);
-	const physicalMatches =
-		resource &&
-		isHashStableContentFingerprint(fingerprint) &&
-		matchesStableContentFingerprint(fingerprint, resource) &&
-		canonical.files[event.path]?.remoteFingerprint ===
-			(resource.sha256 ?? resource.md5);
-	if (!physicalMatches) {
-		const snapshot = await client.downloadStableLogicalFile(remotePath);
-		if (!snapshot || (await computeSha256(snapshot.content)) !== sha256) {
-			return skip("physical-content-differs");
-		}
+	if (await hasDisputedTarget(deps, canonical, event.path)) {
+		recordDecision("physical-content-differs");
+		return "disputed";
 	}
 	const guard = await deps.getSyncGuardResult(
 		false,
@@ -796,7 +867,7 @@ async function confirmUnchangedUpload(
 	}
 	if (
 		event.superseded ||
-		!deps.vaultAdapter.fileExists(event.path) ||
+		!(await deps.vaultAdapter.fileExists(event.path)) ||
 		(await computeSha256(await deps.vaultAdapter.readFile(event.path))) !==
 			sha256
 	) {
@@ -813,6 +884,33 @@ async function confirmUnchangedUpload(
 		canonicalRevision: latest.revision,
 		sha256,
 	};
+}
+
+/** Check before allocating a FIFO slot and again at the actual write boundary. */
+async function hasDisputedTarget(
+	deps: Dependencies,
+	index: SyncIndex,
+	path: string,
+): Promise<boolean> {
+	const winner = index.files[path];
+	if (!winner || winner.deleted) {
+		return false;
+	}
+	const client = deps.fileOperations.yandexClient;
+	const remotePath = joinPath(deps.settings.remotePath, path);
+	const resource = await client.getLogicalResource(remotePath);
+	if (!resource || resource.type !== "file") {
+		return true;
+	}
+	if (matchesPhysicalContentHash(winner.remoteFingerprint, resource)) {
+		return false;
+	}
+	// IDs can survive overwrites, and encryption can change the raw hash of identical plaintext.
+	const snapshot = await client.downloadStableLogicalFile(
+		remotePath,
+		resource,
+	);
+	return !snapshot || snapshot.sha256 !== winner.sha256;
 }
 
 /** Snapshot current watcher events and retain causal receipts before physical application. */
@@ -860,9 +958,10 @@ async function prepareRealtimeEvents(
 					!event.supersededByRenameId &&
 					event.mutationId
 				) {
-					const noop = deps.indexManager.replacePendingPutWithNoop(
-						event.mutationId,
-					);
+					const noop =
+						deps.indexManager.replacePendingFileMutationWithNoop(
+							event.mutationId,
+						);
 					if (noop) {
 						prepared.push({
 							...event,
@@ -903,7 +1002,7 @@ async function prepareRealtimeEvents(
 				});
 				continue;
 			}
-			if (!deps.vaultAdapter.fileExists(event.path)) {
+			if (!(await deps.vaultAdapter.fileExists(event.path))) {
 				const remoteIndex = deps.indexManager.getRemoteIndex();
 				if (
 					isMissingUploadSuperseded(
@@ -967,11 +1066,23 @@ async function prepareRealtimeEvents(
 							(unchangedDecisions[reason] ?? 0) + 1;
 					},
 				);
-				if (unchanged) {
+				if (unchanged && unchanged !== "disputed") {
 					event.snapshotSha256 = sha256;
 					batchResult.uploadReceipts.push(unchanged);
 					batchResult.completed.push(event.id);
 					continue;
+				}
+				if (
+					unchanged === "disputed" ||
+					(await hasDisputedTarget(
+						deps,
+						deps.indexManager.getRemoteIndex(),
+						event.path,
+					))
+				) {
+					batchResult.requiresFullSync = "reconcile-upload";
+					batchResult.retry.push(event.id);
+					break;
 				}
 				retainedBytes += content.byteLength;
 				const mutation =
@@ -1008,11 +1119,30 @@ async function prepareRealtimeEvents(
 			}
 			continue;
 		}
+		// An unbound notification cannot delete a successor. Full sync compares its
+		// current bytes with the live baseline and preserves any concurrent edit.
+		if (
+			event.mutationId !== undefined ||
+			event.mutationSeq !== undefined ||
+			(await deps.vaultAdapter.fileExists(event.path))
+		) {
+			deferExactDelete(batchResult, event.id);
+			continue;
+		}
 		const pendingPut = reusePendingFileMutation(deps, event, "put");
 		const canonicalSource =
 			deps.indexManager.getRemoteIndex().files[event.path];
 		const baselineSource =
 			deps.indexManager.getLocalIndex().files[event.path];
+		const pendingDelete = reusePendingFileMutation(
+			deps,
+			event,
+			"delete-file",
+		);
+		if (!pendingPut && !pendingDelete && baselineSource?.deleted) {
+			batchResult.superseded.push(event.id);
+			continue;
+		}
 		const pendingPutApplied =
 			pendingPut !== undefined &&
 			wasMutationApplied(
@@ -1025,7 +1155,7 @@ async function prepareRealtimeEvents(
 			(!canonicalSource || canonicalSource.deleted) &&
 			(!baselineSource || baselineSource.deleted)
 		) {
-			const noop = deps.indexManager.replacePendingPutWithNoop(
+			const noop = deps.indexManager.replacePendingFileMutationWithNoop(
 				pendingPut.id,
 			);
 			if (noop) {
@@ -1062,13 +1192,14 @@ async function prepareRealtimeEvents(
 		deps.indexManager.markLocalFileDeleted(event.path);
 		prepared.push({
 			...event,
+			event,
 			mutation:
 				(pendingPut
 					? deps.indexManager.replacePendingPutWithDelete(
 							pendingPut.id,
 						)
 					: undefined) ??
-				reusePendingFileMutation(deps, event, "delete-file") ??
+				pendingDelete ??
 				deps.indexManager.enqueueMutation("delete-file", event.path, {
 					baselineSha256,
 					epoch: event.epoch,

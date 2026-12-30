@@ -3,6 +3,7 @@ import type {
 	EncryptionModeDescriptor,
 	FileMetadata,
 	SyncIndex,
+	UploadIntent,
 } from "../../types";
 import { CURRENT_INDEX_FORMAT } from "../../types";
 import { isProtectedPath } from "../../utils/path-utils";
@@ -112,6 +113,42 @@ export function validateEncryptionModeDescriptor(
 	}
 }
 
+/** Reject malformed attempt metadata before using it to classify remote content. */
+export function validateUploadIntents(
+	value: unknown,
+	revision: number,
+): asserts value is UploadIntent[] {
+	const ids = new Set<string>();
+	assertIndexSection(
+		Array.isArray(value),
+		"uploadIntents",
+		"expected a list",
+	);
+	for (const item of value) {
+		assertIndexSection(
+			isJsonRecord(item) &&
+				Object.keys(item).length === 6 &&
+				typeof item.id === "string" &&
+				/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(item.id) &&
+				!ids.has(item.id) &&
+				isLogicalPath(item.path) &&
+				!isProtectedPath(item.path) &&
+				(item.sha256 === null ||
+					(typeof item.sha256 === "string" &&
+						/^[a-f0-9]{64}$/.test(item.sha256))) &&
+				typeof item.deviceId === "string" &&
+				item.deviceId.length > 0 &&
+				isNonNegativeInteger(item.seq) &&
+				Number.isSafeInteger(item.seq) &&
+				isNonNegativeInteger(item.revision) &&
+				item.revision <= revision,
+			"uploadIntents",
+			"invalid upload intent",
+		);
+		ids.add(item.id);
+	}
+}
+
 /** Validate current canonical records before any state or physical write. */
 export function validateCurrentIndexShape(
 	data: JsonRecord,
@@ -132,6 +169,7 @@ export function validateCurrentIndexShape(
 	}
 	const allowedRootKeys = new Set([
 		...requiredRootKeys,
+		"uploadIntents",
 		"maintenance",
 		"epochAdoption",
 	]);
@@ -166,6 +204,9 @@ export function validateCurrentIndexShape(
 		"root",
 		"deviceId is required",
 	);
+	if (data.uploadIntents !== undefined) {
+		validateUploadIntents(data.uploadIntents, data.revision);
+	}
 	assertIndexSection(isJsonRecord(data.files), "files", "must be an object");
 	for (const [path, raw] of Object.entries(data.files)) {
 		assertIndexSection(

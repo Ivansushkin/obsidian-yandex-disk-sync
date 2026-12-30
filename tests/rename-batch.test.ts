@@ -3,6 +3,7 @@ import test from "node:test";
 import { RemoteIndexTransactionError } from "../src/sync/canonical/manager";
 import type { DurableRenameEvent } from "../src/sync/realtime/rules";
 import {
+	UploadRefused,
 	bytes,
 	codecFor,
 	device,
@@ -13,6 +14,137 @@ import {
 
 for (const encrypted of [false, true]) {
 	const mode = encrypted ? "encrypted" : "plaintext";
+	test(`${mode} leaving sync scope preserves a concurrent edit or a restored source`, async (t) => {
+		const make = managedDevices(t);
+		const codec = await codecFor(encrypted);
+		for (const restored of [false, true]) {
+			const disk = new MemoryDisk();
+			const a = make(disk, "a", codec);
+			const b = make(disk, "b", codec);
+			a.settings.excludePatterns = ["skip/**"];
+			a.vault.put("a.md", bytes("base"));
+			await a.full();
+			await b.full();
+			a.start();
+			a.vault.rename("a.md", "skip/a.md");
+			await a.saved();
+			if (restored) {
+				await a.drain();
+				await b.full();
+				b.assertLocal("a.md");
+			}
+			b.vault.put("a.md", bytes("peer"));
+			await b.full();
+			const winner = (await b.canonical()).files["a.md"];
+			const restarted = make(disk, "a", codec, a.vault, a.crash());
+			restarted.settings.excludePatterns = ["skip/**"];
+			await restarted.full();
+			await b.full();
+			await restarted.assertSettled({ "a.md": "peer" });
+			restarted.assertLocal("skip/a.md", "base");
+			assert.deepEqual((await b.canonical()).files["a.md"], winner);
+		}
+	});
+
+	test(`${mode} rejected put cannot publish an excluded folder rename target`, async (t) => {
+		const make = managedDevices(t);
+		const disk = new MemoryDisk();
+		const codec = await codecFor(encrypted);
+		const a = make(disk, "a", codec);
+		const old = "Old/.prefs",
+			target = "New/.prefs";
+		a.settings.syncHiddenFiles = true;
+		a.settings.excludePatterns = [target];
+		const lookup = a.vault.getAbstractFileByPath.bind(a.vault);
+		a.vault.getAbstractFileByPath = (path) =>
+			path.endsWith("/.prefs") ? null : lookup(path);
+		a.vault.put("Old/file.md", bytes("base"));
+		await a.full();
+		a.vault.put(old, bytes("pending"), false);
+		const physical = await a.client.getPhysicalPath("vault/" + old);
+		disk.beforeRequest = async (method, endpoint, path) => {
+			if (
+				method === "PUT" &&
+				endpoint === "/upload" &&
+				path === physical
+			) {
+				throw new UploadRefused("denied");
+			}
+		};
+		assert.equal((await a.engine.fullSync()).success, false);
+		const pending = a.index.getPendingMutations();
+		assert.equal(pending[0]?.path, old);
+		const writes: string[] = [];
+		disk.beforeRequest = async (method, endpoint, path) => {
+			if (method === "PUT" && endpoint === "/upload") {
+				writes.push(path);
+			}
+		};
+		a.start();
+		a.vault.rename("Old", "New");
+		a.vault.put(target, bytes("private"), false);
+		await a.drain();
+		assert.ok(!writes.includes(physical));
+		assert.deepEqual(a.index.getPendingMutations(), pending);
+		const saved = a.crash();
+		assert.equal(saved.pendingWatcherEvents.length, 1);
+		const b = make(disk, "b", codec);
+		b.settings.syncHiddenFiles = true;
+		b.settings.excludePatterns = [target];
+		await b.full();
+		b.assertLocal(old);
+		const restarted = make(disk, "a", codec, a.vault, saved);
+		restarted.settings.syncHiddenFiles = true;
+		restarted.settings.excludePatterns = [target];
+		await restarted.full();
+		restarted.assertLocal(target, "private");
+		assert.deepEqual(restarted.index.getPendingMutations(), []);
+		assert.deepEqual(restarted.watcher.getDeferredEvents(), []);
+		assert.ok(!writes.includes(physical));
+		assert.ok(
+			!writes.includes(await a.client.getPhysicalPath("vault/" + target)),
+		);
+		await b.full();
+		b.assertLocal("New/file.md", "base");
+		b.assertLocal(old);
+	});
+
+	test(`${mode} mixed folder rename requests one full and waits for selected children`, async (t) => {
+		const make = managedDevices(t);
+		const disk = new MemoryDisk();
+		const codec = await codecFor(encrypted);
+		const a = make(disk, "a", codec),
+			b = make(disk, "b", codec);
+		a.settings.syncHiddenFiles = true;
+		b.settings.syncHiddenFiles = false;
+		b.settings.syncInterval = 0;
+		a.vault.put("Notes/a.md", bytes("base"));
+		a.vault.put("Notes/.prefs", bytes("hidden"));
+		await a.full();
+		await b.full();
+		let requests = 0;
+		const done = new Promise<void>((resolve, reject) => {
+			b.watcher.setFullSyncRequestCallback(async () => {
+				requests++;
+				await b.full().then(() => resolve(), reject);
+			});
+		});
+		b.start();
+		b.vault.rename("Notes", "Work");
+		await b.drain();
+		assert.equal(b.engine.getState().lastOutcome, "deferred");
+		assert.equal(b.lastSaved().pendingWatcherEvents.length, 1);
+		await done;
+		assert.deepEqual(b.watcher.getDeferredEvents(), []);
+		assert.equal(b.engine.getState().lastOutcome, "success");
+		await a.full();
+		await a.assertSettled({
+			"Work/a.md": "base",
+			"Notes/.prefs": "hidden",
+		});
+		assert.equal(requests, 1);
+	});
+
 	test(`${mode} independent file and folder renames share two canonical commits`, async () => {
 		const { disk, a, b, drain } = await queuedRenames(encrypted, true);
 		try {
@@ -173,7 +305,9 @@ for (const encrypted of [false, true]) {
 							failure === "intent" ||
 							(failure === "completion" && indexWrites > 1)
 						) {
-							throw new Error(`Synthetic ${failure} failure`);
+							throw new UploadRefused(
+								`Synthetic ${failure} failure`,
+							);
 						}
 					}
 					if (
@@ -706,6 +840,58 @@ for (const encrypted of [false, true]) {
 
 for (const encrypted of [false, true]) {
 	const mode = encrypted ? "encrypted" : "plaintext";
+	for (const nested of [false, true]) {
+		test(`${mode} an excluded pending folder move does not block visible files${nested ? " with nested exclusions" : ""}`, async (t) => {
+			const open = managedDevices(t),
+				disk = new MemoryDisk(),
+				codec = await codecFor(encrypted);
+			const writer = open(disk, "writer", codec),
+				reader = open(disk, "reader", codec);
+			writer.settings.syncHiddenFiles = true;
+			const old = nested ? "old" : ".old",
+				next = nested ? "new" : ".new",
+				suffix = nested ? "/sub/x" : "/x";
+			if (nested) {
+				reader.settings.excludePatterns = ["old/sub/**", "new/sub/**"];
+			}
+			writer.vault.put(old + suffix, bytes("move"));
+			writer.vault.put("visible.md", bytes("old"));
+			await writer.full();
+			await reader.full();
+			writer.start();
+			const physicalSource = await writer.client.getPhysicalPath(
+				"vault/" + old + suffix,
+			);
+			const physicalTarget = await writer.client.getPhysicalPath(
+				"vault/" + next + suffix,
+			);
+			disk.beforeRequest = async (_method, endpoint, path) => {
+				if (
+					endpoint.endsWith("/resources/move") &&
+					path === physicalTarget
+				) {
+					throw new Error("simulate interrupted folder move");
+				}
+			};
+			writer.vault.rename(old, next);
+			await writer.drain();
+			writer.crash();
+			disk.beforeRequest = undefined;
+			const move = Object.values((await reader.canonical()).moves)[0];
+			assert.ok(move?.pending && move.kind === "folder");
+			reader.vault.put("visible.md", bytes("fresh"));
+			await reader.full();
+			const current = await reader.canonical();
+			assert.equal(current.moves[move.id]?.pending, true);
+			assert.ok(disk.files.has(physicalSource));
+			const first = open(disk, "first", codec);
+			first.settings.excludePatterns = [
+				...reader.settings.excludePatterns,
+			];
+			await first.full();
+			first.assertLocal("visible.md", "fresh");
+		});
+	}
 	test(`${mode} a foreign folder child coalesces with an equal target and resumes its original move`, async (t) => {
 		const open = managedDevices(t);
 		const disk = new MemoryDisk();

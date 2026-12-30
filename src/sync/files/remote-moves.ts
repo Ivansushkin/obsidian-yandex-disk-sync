@@ -1,3 +1,4 @@
+import { isUploadPending } from "../../errors";
 import { VaultAdapter } from "../../api/vault-adapter";
 import { YandexDiskClient } from "../../api/yandex-client";
 import type {
@@ -11,6 +12,7 @@ import { logger, shortenDiagnosticValue } from "../../utils/logger";
 import { joinPath } from "../../utils/path-utils";
 import {
 	getPhysicalResourceFingerprint,
+	matchesPhysicalContentHash,
 	matchesPhysicalResourceFingerprint,
 	getStableContentFingerprint,
 	isHashStableContentFingerprint,
@@ -389,7 +391,7 @@ export async function readMatchingLocalSnapshot(
 	path: string,
 	expectedSha256: string | undefined,
 ): Promise<{ content: ArrayBuffer; sha256: string } | undefined> {
-	if (!expectedSha256 || !deps.vaultAdapter.fileExists(path)) {
+	if (!expectedSha256 || !(await deps.vaultAdapter.fileExists(path))) {
 		return undefined;
 	}
 	const content = await deps.vaultAdapter.readFile(path);
@@ -412,14 +414,14 @@ export async function materializeMoveTarget(
 			snapshot.content,
 		);
 	} catch (error) {
+		if (isUploadPending(error)) {
+			throw error;
+		}
 		uploadFailure = error;
 	}
 	const written =
 		await deps.yandexClient.downloadStableLogicalFile(remotePath);
-	if (
-		!written ||
-		(await computeSha256(written.content)) !== metadata.sha256
-	) {
+	if (!written || written.sha256 !== metadata.sha256) {
 		if (uploadFailure instanceof Error) {
 			throw uploadFailure;
 		}
@@ -565,17 +567,17 @@ export async function deleteMoveSourceIfUnchanged(
 				target.changedRevision &&
 			verifiedTarget.metadata.lastModifiedBy === target.lastModifiedBy &&
 			verifiedTarget.metadata.mutationSeq === target.mutationSeq;
-		const matchesCanonicalHash =
-			target.remoteFingerprint &&
-			(target.remoteFingerprint === physicalTarget.sha256 ||
-				target.remoteFingerprint === physicalTarget.md5);
+		const matchesCanonicalHash = matchesPhysicalContentHash(
+			target.remoteFingerprint,
+			physicalTarget,
+		);
 		if (!proofMatches && !matchesCanonicalHash) {
 			const snapshot = await deps.yandexClient
 				.downloadStableLogicalFile(targetPath, physicalTarget)
 				.catch(() => null);
 			if (
 				!snapshot?.verifiedRawHashAlgorithm ||
-				(await computeSha256(snapshot.content)) !== target.sha256
+				snapshot.sha256 !== target.sha256
 			) {
 				throw new MoveCleanupAuthorityError();
 			}

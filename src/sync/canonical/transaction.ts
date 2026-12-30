@@ -1,3 +1,4 @@
+import { isUploadPending } from "../../errors";
 import type { EncryptionCodec } from "../../crypto/encryption";
 import type { SyncIndex, YandexResource } from "../../types";
 
@@ -136,7 +137,10 @@ export async function rollbackRawIndexSnapshot(
 
 	try {
 		await backend.writeRaw(lockPath, originalRaw);
-	} catch {
+	} catch (error) {
+		if (isUploadPending(error)) {
+			throw error;
+		}
 		// Verify the lock bytes because the upload may have succeeded remotely.
 	}
 	const restoredLock = await backend.readRaw(lockPath);

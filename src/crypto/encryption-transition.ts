@@ -251,23 +251,17 @@ export class EncryptionTransitionController {
 					skipEncryptionGuard: true,
 					skipMaintenanceGuard: true,
 					authoritativeEncryption: Boolean(transition.replacement),
-					capturePhysicalRewriteReference: transition.replacement
-						? async (path, file) => {
-								if (file) {
-									setRecordValue(
-										transition.referenceFiles!,
-										path,
-										{ ...file },
-									);
-								} else {
-									delete transition.referenceFiles![path];
-									delete transition.targetRawByLogicalPath[
-										path
-									];
-								}
-								await this.lifecycle.setPhase(transition.phase);
-							}
-						: undefined,
+					capturePhysicalRewriteReference: async (path, file) => {
+						if (file) {
+							setRecordValue(transition.referenceFiles!, path, {
+								...file,
+							});
+						} else {
+							delete transition.referenceFiles?.[path];
+							delete transition.targetRawByLogicalPath[path];
+						}
+						await this.lifecycle.setPhase(transition.phase);
+					},
 					verifyPhysicalRewriteUpload: async (logicalPath, sha256) =>
 						await this.lifecycle.verifyTargetUpload(
 							transition,

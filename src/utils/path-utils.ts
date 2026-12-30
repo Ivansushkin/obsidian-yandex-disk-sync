@@ -31,6 +31,11 @@ export function assertForcePath(path: string): void {
 
 export const VAULT_TRASH_DIRECTORY = ".trash";
 
+/** Dot-prefixed entries can be present in storage but absent from the Vault tree. */
+export function hasHiddenSegment(path: string): boolean {
+	return path.split("/").some((part) => part.startsWith("."));
+}
+
 /** Reserve Obsidian's vault-root trash without reserving nested names or codec metadata. */
 export function isVaultTrashPath(path: string): boolean {
 	return (
@@ -54,6 +59,21 @@ export function isForceServicePath(path: string): boolean {
 	);
 }
 
+/** Protect sync plugin files and legacy logs across profiles and case variants. */
+export function isSyncStorage(path: string, configDir?: string): boolean {
+	const key = getPortablePathKey(path);
+	const root = key.split("/")[0]!;
+	return (
+		isLegacyPluginDataPath(key) ||
+		(root.startsWith(".") &&
+			(key === root + "/" + LEGACY_LOG_DIRECTORY ||
+				key.startsWith(root + "/" + LEGACY_LOG_DIRECTORY + "/"))) ||
+		Boolean(
+			configDir && isForcePluginPath(key, getPortablePathKey(configDir)),
+		)
+	);
+}
+
 /** Keep the installed sync plugin, its state and its old log directory local. */
 export function isForcePluginPath(path: string, configDir: string): boolean {
 	return (
@@ -66,6 +86,24 @@ export function isForcePluginPath(path: string, configDir: string): boolean {
 	);
 }
 
+/** Match both historical timestamps and current names with a random suffix. */
+export function matchBackupName(name: string): RegExpMatchArray | null {
+	return name.match(
+		/^backup_(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-(\d{2})(?:-(\d{3})_[A-Za-z0-9_-]{16})?(?:\.enc)?\.zip$/,
+	);
+}
+
+/** Only direct children with the current random suffix are single-use archive targets. */
+export function isUniqueBackupPath(relative: string): boolean {
+	const prefix = ".backup/";
+	if (!relative.startsWith(prefix)) {
+		return false;
+	}
+	const match = matchBackupName(relative.slice(prefix.length));
+	const millisecondsWithRandomSuffix = match?.[7];
+	return millisecondsWithRandomSuffix !== undefined;
+}
+
 /** Protect the Force/archive namespace before applying caller-specific user filters. */
 export function isForceSourcePath(path: string, configDir: string): boolean {
 	return (
@@ -73,8 +111,7 @@ export function isForceSourcePath(path: string, configDir: string): boolean {
 		path !== ".backup" &&
 		!path.startsWith(".backup/") &&
 		!isForceServicePath(path) &&
-		!isForcePluginPath(path, configDir) &&
-		!isLegacyPluginDataPath(path)
+		!isSyncStorage(path, configDir)
 	);
 }
 
@@ -87,7 +124,7 @@ export function preservesForceLocalPath(
 		isVaultTrashPath(path) ||
 		path === ".backup" ||
 		path.startsWith(".backup/") ||
-		isForcePluginPath(path, configDir)
+		isSyncStorage(path, configDir)
 	);
 }
 
@@ -154,6 +191,22 @@ export function getAncestorDirectories(
 	return directories;
 }
 
+/** Keep an unreadable directory and all its descendants out of a partial scan. */
+export function isInUnavailableDirectory(
+	path: string,
+	unavailable?: ReadonlyMap<string, unknown>,
+): boolean {
+	if (!unavailable?.size) {
+		return false;
+	}
+	for (let current = path; current; current = getDirectory(current)) {
+		if (unavailable.has(current)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 /** Collect unique ancestors in deletion order, without changing path policy. */
 export function getAncestorDirectoriesDeepestFirst(
 	filePaths: Iterable<string>,
@@ -171,7 +224,7 @@ export function getAncestorDirectoriesDeepestFirst(
 export function getExtension(path: string): string {
 	const fileName = getFileName(path);
 	const lastDot = fileName.lastIndexOf(".");
-	return lastDot >= 0 ? fileName.slice(lastDot + 1).toLowerCase() : "";
+	return lastDot > 0 ? fileName.slice(lastDot + 1) : "";
 }
 
 /**
@@ -249,14 +302,13 @@ export function getPortablePathKey(path: string): string {
 	return path.normalize("NFC").toLocaleLowerCase("en-US");
 }
 
-/** Check a portable tree and its intersections with independently retained paths. */
-export function hasPortablePathCollision(
-	paths: Iterable<string>,
-	folders: Iterable<string> = [],
-	retained?: { files: Iterable<string>; directories: Iterable<string> },
-): boolean {
-	const observed = new Map<string, { spelling: string; file: boolean }>();
-	const inspect = (path: string, file: boolean, record: boolean): boolean => {
+/** Index exact spelling and file/folder identity at every portable path prefix. */
+export class PortablePathIndex {
+	private readonly observed = new Map<
+		string,
+		{ spelling: string; file: boolean }
+	>();
+	inspect(path: string, file: boolean, record: boolean): boolean {
 		const segments = normalizePath(path).split("/");
 		for (let i = 1; i <= segments.length; i++) {
 			const spelling = segments.slice(0, i).join("/");
@@ -265,7 +317,7 @@ export function hasPortablePathCollision(
 			}
 			const key = getPortablePathKey(spelling);
 			const isFile = file && i === segments.length;
-			const previous = observed.get(key);
+			const previous = this.observed.get(key);
 			if (
 				previous &&
 				(previous.spelling !== spelling || previous.file !== isFile)
@@ -273,29 +325,38 @@ export function hasPortablePathCollision(
 				return true;
 			}
 			if (record) {
-				observed.set(key, { spelling, file: isFile });
+				this.observed.set(key, { spelling, file: isFile });
 			}
 		}
 		return false;
-	};
+	}
+}
+
+/** Check a portable tree and its intersections with independently retained paths. */
+export function hasPortablePathCollision(
+	paths: Iterable<string>,
+	folders: Iterable<string> = [],
+	retained?: { files: Iterable<string>; directories: Iterable<string> },
+): boolean {
+	const index = new PortablePathIndex();
 	for (const path of folders) {
-		if (inspect(path, false, true)) {
+		if (index.inspect(path, false, true)) {
 			return true;
 		}
 	}
 	for (const path of paths) {
-		if (inspect(path, true, true)) {
+		if (index.inspect(path, true, true)) {
 			return true;
 		}
 	}
 	if (retained) {
 		for (const path of retained.directories) {
-			if (inspect(path, false, false)) {
+			if (index.inspect(path, false, false)) {
 				return true;
 			}
 		}
 		for (const path of retained.files) {
-			if (inspect(path, true, false)) {
+			if (index.inspect(path, true, false)) {
 				return true;
 			}
 		}
@@ -328,61 +389,127 @@ export function matchesPatterns(path: string, patterns: string[]): boolean {
 	return patterns.some((pattern) => matchPattern(path, pattern));
 }
 
-/**
- * Check if file should be synchronized
- */
+/** Find the first hidden boundary. A general wildcard must not cross it. */
+function hiddenRoot(path: string, configDir?: string): string | undefined {
+	if (configDir && (path === configDir || path.startsWith(configDir + "/"))) {
+		return configDir;
+	}
+	const segment = /(?:^|\/)\.[^/]*/.exec(path);
+	return segment
+		? path.slice(0, segment.index + segment[0].length)
+		: undefined;
+}
+
+/** Only an explicit dot segment or the named configuration root can opt in. */
+export function isExplicitHiddenPattern(
+	pattern: string,
+	configDir?: string,
+): boolean {
+	return hiddenRoot(normalizePath(pattern), configDir) !== undefined;
+}
+
+/** Literal directory exclusions apply to descendants, including direct recovery lookups. */
+function excludesSubtree(path: string, patterns: string[]): boolean {
+	return patterns.some((pattern) => {
+		const normalized = normalizePath(pattern);
+		if (!normalized.includes("*")) {
+			return path === normalized || path.startsWith(normalized + "/");
+		}
+		if (!normalized.split("/").pop()?.startsWith(".")) {
+			return false;
+		}
+		return [path, ...getAncestorDirectories([path])].some((parent) =>
+			matchPattern(parent, normalized),
+		);
+	});
+}
+
+/** Match a hidden root separately from its suffix so ** cannot grant another hidden parent. */
+function explicitSelection(
+	path: string,
+	root: string,
+	patterns: string[],
+	configDir?: string,
+	directory = false,
+): boolean {
+	return patterns.some((pattern) => {
+		const normalized = normalizePath(pattern);
+		const grant = hiddenRoot(normalized, configDir);
+		if (!grant || !matchPattern(root, grant)) {
+			return false;
+		}
+		const suffix = normalized.slice(grant.length + 1);
+		if (!suffix) {
+			return true;
+		}
+		if (path === root) {
+			return directory;
+		}
+		const relative = path.slice(root.length + 1);
+		if (
+			!suffix.includes("*") &&
+			(relative === suffix || relative.startsWith(suffix + "/"))
+		) {
+			return true;
+		}
+		return directory
+			? mayContainMatch(relative, suffix)
+			: matchPattern(relative, suffix);
+	});
+}
+
+/** Directory discovery may follow a glob prefix without selecting the whole folder. */
+function mayContainMatch(path: string, pattern: string): boolean {
+	if (!pattern.includes("/") && !pattern.includes("**")) {
+		return false;
+	}
+	const prefix = pattern.split("*")[0]!;
+	return (
+		!prefix ||
+		prefix.startsWith(path + "/") ||
+		(path + "/").startsWith(prefix)
+	);
+}
+
+/** Apply permanent protections and exclusions before considering any explicit grant. */
 export function shouldSyncFile(
 	path: string,
 	includePatterns: string[],
 	excludePatterns: string[],
-	syncDotObsidian: boolean,
+	syncHiddenFiles: boolean,
 	configDir?: string,
+	explicit = true,
 ): boolean {
 	const normalized = normalizePath(path);
-
-	// Check if path is protected (never sync)
-	if (isVaultTrashPath(normalized) || isProtectedPath(normalized)) {
-		return false;
-	}
-
-	if (configDir) {
-		const pluginDataPaths = [...PLUGIN_DIRECTORY_NAMES].map((name) =>
-			joinPath(configDir, "plugins", name),
-		);
-		const legacyLogPath = joinPath(configDir, LEGACY_LOG_DIRECTORY);
-		if (
-			pluginDataPaths.some(
-				(path) =>
-					normalized === path || normalized.startsWith(`${path}/`),
-			) ||
-			normalized === legacyLogPath ||
-			normalized.startsWith(`${legacyLogPath}/`)
-		) {
-			return false;
-		}
-	}
-
-	// Check config directory
 	if (
-		configDir &&
-		(normalized === configDir || normalized.startsWith(`${configDir}/`))
+		isVaultTrashPath(normalized) ||
+		isProtectedPath(normalized) ||
+		isSyncStorage(normalized, configDir)
 	) {
-		if (!syncDotObsidian) {
-			return false;
-		}
-	}
-
-	// Check exclusions
-	if (matchesPatterns(normalized, excludePatterns)) {
 		return false;
 	}
-
-	// Check inclusions
-	if (includePatterns.length === 0) {
+	const root = hiddenRoot(normalized, configDir);
+	if (root && !syncHiddenFiles && !explicit) {
+		return false;
+	}
+	if (
+		matchesPatterns(normalized, excludePatterns) ||
+		(explicit && excludesSubtree(normalized, excludePatterns))
+	) {
+		return false;
+	}
+	if (
+		root &&
+		explicit &&
+		explicitSelection(normalized, root, includePatterns, configDir)
+	) {
 		return true;
 	}
-
-	return matchesPatterns(normalized, includePatterns);
+	return (
+		(!root || syncHiddenFiles) &&
+		(!includePatterns.length ||
+			matchesPatterns(normalized, includePatterns))
+	);
 }
 
 /** Traverse possible included descendants without mistaking a directory for a file glob. */
@@ -390,42 +517,60 @@ export function shouldTraverseSyncDirectory(
 	path: string,
 	includePatterns: string[],
 	excludePatterns: string[],
-	syncDotObsidian: boolean,
+	syncHiddenFiles: boolean,
 	configDir: string,
+	explicit = true,
 ): boolean {
+	const normalized = normalizePath(path);
 	if (
-		!shouldSyncFile(path, [], [], syncDotObsidian, configDir) ||
+		!shouldSyncFile(normalized, [], [], true, configDir) ||
+		(explicit && excludesSubtree(normalized, excludePatterns)) ||
 		excludePatterns.some(
 			(pattern) =>
 				pattern === "**" ||
 				(pattern.endsWith("/**") &&
-					matchPattern(path, pattern.slice(0, -3))),
+					[normalized, ...getAncestorDirectories([normalized])].some(
+						(parent) => matchPattern(parent, pattern.slice(0, -3)),
+					)),
 		)
 	) {
 		return false;
 	}
+	const root = hiddenRoot(normalized, configDir);
+	if (
+		root &&
+		explicit &&
+		explicitSelection(normalized, root, includePatterns, configDir, true)
+	) {
+		return true;
+	}
 	return (
-		includePatterns.length === 0 ||
-		includePatterns.some((pattern) => {
-			const normalized = normalizePath(pattern);
-			if (!normalized.includes("/") && !normalized.includes("**")) {
-				return false;
-			}
-			const prefix = normalized.split("*")[0]!;
-			return (
-				!prefix ||
-				prefix.startsWith(`${path}/`) ||
-				`${path}/`.startsWith(prefix)
-			);
-		})
+		(!root || syncHiddenFiles) &&
+		(!includePatterns.length ||
+			includePatterns.some((pattern) =>
+				mayContainMatch(normalized, normalizePath(pattern)),
+			))
 	);
 }
 
 /** Filename codecs add a 16-byte tag and emit unpadded Base64URL segments. */
 export function mayBeEncryptedPath(path: string): boolean {
-	return path
-		.split("/")
-		.every((segment) => /^[A-Za-z0-9_-]{23,}$/.test(segment));
+	return path.split("/").every((segment) => {
+		if (!/^[A-Za-z0-9_-]{23,}$/.test(segment)) {
+			return false;
+		}
+		// Match the codec's canonical unpadded Base64URL check, including unused trailing bits.
+		switch (segment.length % 4) {
+			case 0:
+				return true;
+			case 2:
+				return /[AQgw]$/.test(segment);
+			case 3:
+				return /[AEIMQUYcgkosw048]$/.test(segment);
+			default:
+				return false;
+		}
+	});
 }
 
 /** Raw encrypted directory names must be decoded before applying logical file filters. */
@@ -433,23 +578,20 @@ export function shouldInspectRawSyncDirectory(
 	path: string,
 	includePatterns: string[],
 	excludePatterns: string[],
-	syncDotObsidian: boolean,
+	syncHiddenFiles: boolean,
 	configDir: string,
 	encrypted: boolean,
+	explicit = true,
 ): boolean {
-	if (
-		!shouldTraverseSyncDirectory(path, [], excludePatterns, true, configDir)
-	) {
-		return false;
-	}
 	return encrypted && mayBeEncryptedPath(path)
-		? true
+		? shouldSyncFile(path, [], [], true, configDir)
 		: shouldTraverseSyncDirectory(
 				path,
 				includePatterns,
 				excludePatterns,
-				syncDotObsidian,
+				syncHiddenFiles,
 				configDir,
+				explicit,
 			);
 }
 
@@ -458,26 +600,20 @@ export function shouldInspectRawSyncPath(
 	path: string,
 	includePatterns: string[],
 	excludePatterns: string[],
-	syncDotObsidian: boolean,
+	syncHiddenFiles: boolean,
 	configDir: string,
 	encrypted: boolean,
+	explicit = true,
 ): boolean {
-	if (
-		!shouldSyncFile(path, [], [], true, configDir) ||
-		matchesPatterns(path, excludePatterns)
-	) {
-		return false;
-	}
-	// AES-SIV adds a 16-byte tag to each non-empty filename before Base64URL encoding.
-	const mayBeEncoded = mayBeEncryptedPath(path);
-	return encrypted && mayBeEncoded
-		? true
+	return encrypted && mayBeEncryptedPath(path)
+		? shouldSyncFile(path, [], [], true, configDir)
 		: shouldSyncFile(
 				path,
 				includePatterns,
 				excludePatterns,
-				syncDotObsidian,
+				syncHiddenFiles,
 				configDir,
+				explicit,
 			);
 }
 

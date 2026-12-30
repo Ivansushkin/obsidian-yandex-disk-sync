@@ -13,6 +13,7 @@ export interface RemoteObservation {
 		LocalSyncState,
 		| "observedEpoch"
 		| "observedRevision"
+		| "unverifiedHiddenPaths"
 		| "lastSyncTime"
 		| "files"
 		| "folderTombstones"
@@ -78,7 +79,7 @@ export interface SyncRunOptions {
 	requireStableCanonical?: boolean;
 	/** Re-run the remote encryption guard through this transition's local block. */
 	validateThroughExternalEncryptionBlock?: boolean;
-	/** Only a locally confirmed replacement may overwrite competing target bytes. */
+	/** A locally confirmed replacement may refresh the local reference before copying. */
 	authoritativeEncryption?: boolean;
 	/** Persist changed per-file references before an authoritative rewrite dispatches bytes. */
 	capturePhysicalRewriteReference?: (

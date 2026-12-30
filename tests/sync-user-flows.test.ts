@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 import type { App } from "obsidian";
+import { deferred } from "./helpers/deferred";
 import { persistenceHarness } from "./helpers/lifecycle-fixtures";
 import type { PluginData } from "../src/plugin-persistence";
 import { BackupManager } from "../src/backup/backup-manager";
@@ -10,10 +11,12 @@ import { EncryptionManager } from "../src/crypto/encryption-manager";
 import { EncryptionService } from "../src/crypto/encryption";
 import { RemoteReadTimeoutError } from "../src/errors";
 import { UnreadableRemoteIndexError } from "../src/sync/canonical/manager";
+import { stableSerialize } from "../src/sync/canonical/transaction-rules";
 import { SyncEngine } from "../src/sync/engine";
 import { computeSha256 } from "../src/utils/hash-utils";
 import { logger } from "../src/utils/logger";
 import {
+	UploadRefused,
 	MemoryDisk,
 	bytes,
 	codecFor,
@@ -43,6 +46,461 @@ function bindInitialReadGuards(phone: ReturnType<typeof device>): void {
 		return { blockReason: null, validationToken: manifest.validationToken };
 	});
 }
+
+test("replacement rechecks changes before replay and does not adopt excluded paths", async (t) => {
+	const make = managedDevices(t);
+	for (const encrypted of [false, true]) {
+		const disk = new MemoryDisk();
+		const codec = await codecFor(encrypted);
+		const a = make(disk, "a", codec);
+		const b = make(disk, "b", await codecFor(encrypted));
+		const path = "shared.md";
+		a.vault.put(path, bytes("old"));
+		await a.full();
+		await b.full();
+		a.vault.put(path, bytes("target"));
+		b.vault.put(path, bytes("target"));
+		a.vault.put("excluded.md", bytes("remote"));
+		b.vault.put("excluded.md", bytes("mine"));
+		b.settings.excludePatterns = ["excluded.md"];
+		await seedForceEncryption(disk, a, codec);
+		assert.ok((await runConfirmedForce(a, "from_local")).success);
+		const before = await a.canonical();
+		const scan = b.index.buildLocalIndex.bind(b.index);
+		let scans = 0;
+		b.index.buildLocalIndex = async (...args) => {
+			if (++scans === 2) {
+				b.vault.remove(path);
+			}
+			return await scan(...args);
+		};
+		const failed = await b.engine.fullSync();
+		assert.equal(failed.errors[0]?.code, "epoch-decision-required");
+		assert.deepEqual(await a.canonical(), before);
+		b.engine.setEpochAdoptionDecisionCallback(async () => "preserve");
+		b.vault.put(path, bytes("target"));
+		await b.full();
+		assert.equal(b.index.getLocalIndex().files["excluded.md"], undefined);
+		b.settings.excludePatterns = [];
+		assert.equal((await b.full()).conflicts, 1);
+		b.assertLocal("excluded.md", "remote");
+	}
+});
+
+test("Force excluding a hidden file preserves its physical copy on the returning device", async (t) => {
+	const make = managedDevices(t);
+	for (const encrypted of [false, true]) {
+		for (const mode of ["from_local", "from_remote"] as const) {
+			const disk = new MemoryDisk(),
+				codec = await codecFor(encrypted),
+				a = make(disk, "a", codec),
+				b = make(disk, "b", await codecFor(encrypted));
+			a.settings.syncHiddenFiles = b.settings.syncHiddenFiles = true;
+			const p = ".aux/keep.md";
+			a.vault.put(p, bytes("keep"));
+			a.vault.put("note.md", bytes("note"));
+			await a.full();
+			await b.full();
+			await seedForceEncryption(disk, a, codec);
+			a.settings.syncHiddenFiles = false;
+			assert.equal((await runConfirmedForce(a, mode)).success, true);
+			assert.equal((await a.canonical()).files[p], undefined);
+			const raw = await b.client.getPhysicalPath("vault/" + p);
+			assert.ok(disk.files.has(raw));
+			for (let pass = 0; pass < 2; pass++) {
+				const result = await b.full();
+				assert.equal(result.deleted + result.conflicts, 0);
+				b.assertLocal(p, "keep");
+				assert.ok(disk.files.has(raw));
+				assert.equal(
+					(await b.canonical()).files[p]?.sha256,
+					await computeSha256(bytes("keep")),
+				);
+			}
+		}
+	}
+});
+test("offline replacement resumes three hidden downloads after 142 successful writes", async (t) => {
+	const make = managedDevices(t);
+	for (const encrypted of [false, true]) {
+		const disk = new MemoryDisk(),
+			codec = await codecFor(encrypted);
+		const a = make(disk, "a", codec),
+			b = make(disk, "b", await codecFor(encrypted));
+		a.settings.syncHiddenFiles = b.settings.syncHiddenFiles = true;
+		for (let i = 0; i < 3; i++) {
+			a.vault.put("same" + i + ".md", bytes("same"));
+		}
+		await a.full();
+		await b.full();
+		const updates = Array.from(
+			{ length: 142 },
+			(_, i) => "notes/" + (i % 8) + "/" + i + ".md",
+		);
+		const hidden = [".aux/a.md", ".aux/sub/b.md", ".aux/sub/c.md"];
+		for (const p of [...updates, ...hidden]) {
+			a.vault.put(p, bytes(p));
+		}
+		await seedForceEncryption(disk, a, codec);
+		assert.ok((await runConfirmedForce(a, "from_local")).success);
+		const v = b.vault,
+			lookup = v.getAbstractFileByPath.bind(v);
+		v.folder(".aux/sub");
+		v.getAbstractFileByPath = (p) =>
+			p.startsWith(".aux") ? null : lookup(p);
+		v.createFolder = async (p) => {
+			await new Promise((r) => setImmediate(r));
+			if (await v.adapter.exists(p)) {
+				throw Error("Folder already exists.");
+			}
+			v.folder(p);
+		};
+		const copy = v.adapter.copy;
+		v.adapter.copy = async (from, p) => {
+			if (hidden.includes(p)) {
+				throw Error("simulated interruption");
+			}
+			await copy(from, p);
+		};
+		const first = await b.engine.fullSync();
+		assert.equal(first.downloaded, 142);
+		assert.equal(first.errors.length, 3);
+		v.adapter.copy = copy;
+		const c = make(disk, "b", await codecFor(encrypted), v, b.crash());
+		c.settings.syncHiddenFiles = true;
+		const resumed = await c.full();
+		assert.equal(resumed.downloaded, 3);
+		assert.equal(resumed.conflicts + resumed.uploaded + resumed.deleted, 0);
+		const final = await c.full();
+		assert.equal(
+			final.downloaded + final.uploaded + final.deleted + final.conflicts,
+			0,
+		);
+		for (const p of [...updates, ...hidden]) {
+			c.assertLocal(p, p);
+		}
+		assert.equal(Object.keys((await c.canonical()).files).length, 148);
+		assert.equal(c.index.getObservedEpoch(), (await a.canonical()).epoch);
+	}
+});
+
+test("partial epoch downloads survive restart without inventing offline edits", async (t) => {
+	const make = managedDevices(t);
+	for (const encrypted of [false, true]) {
+		const disk = new MemoryDisk();
+		const codec = await codecFor(encrypted);
+		const a = make(disk, "a", codec);
+		const b = make(disk, "b", await codecFor(encrypted));
+		a.vault.put("old.md", bytes("before"));
+		await a.full();
+		await b.full();
+		a.vault.put("old.md", bytes("after"));
+		a.vault.put("new.md", bytes("received"));
+		a.vault.put("last.md", bytes("remaining"));
+		await seedForceEncryption(disk, a, codec);
+		assert.ok((await runConfirmedForce(a, "from_local")).success);
+		const canonical = await a.canonical();
+		const create = b.vault.createBinary.bind(b.vault);
+		b.vault.createBinary = async (path, content) => {
+			if (path === "last.md") {
+				throw new Error("Temporary write failure");
+			}
+			await create(path, content);
+		};
+		const partial = await b.engine.fullSync();
+		assert.equal(partial.success, false);
+		assert.equal(partial.downloaded, 2);
+		b.vault.createBinary = create;
+		const saved = b.crash();
+		assert.notEqual(saved.localState.observedEpoch, canonical.epoch);
+		const retry = make(
+			disk,
+			"b",
+			await codecFor(encrypted),
+			b.vault,
+			saved,
+		);
+		retry.vault.put("new.md", bytes("offline edit"));
+		assert.equal(
+			(await retry.engine.fullSync()).errors[0]?.code,
+			"epoch-decision-required",
+		);
+		retry.assertLocal("new.md", "offline edit");
+		retry.vault.put("new.md", bytes("received"));
+		const result = await retry.full();
+		assert.equal(result.downloaded, 1);
+		assert.equal(result.conflicts, 0);
+		assert.equal(retry.index.getObservedEpoch(), canonical.epoch);
+		retry.assertLocal("old.md", "after");
+		retry.assertLocal("last.md", "remaining");
+		assert.deepEqual(await a.canonical(), canonical);
+	}
+});
+
+test("pausing while verifying a hidden download prevents local publication", async (t) => {
+	const make = managedDevices(t);
+	const disk = new MemoryDisk();
+	const a = make(disk, "a", null),
+		b = make(disk, "b", null);
+	a.settings.syncHiddenFiles = b.settings.syncHiddenFiles = true;
+	a.vault.put(".prefs", bytes("cloud"));
+	await a.full();
+	let paused = false;
+	const read = b.vault.adapter.readBinary;
+	b.vault.adapter.readBinary = async (path) => {
+		if (!paused && path.endsWith(".part")) {
+			paused = true;
+			b.engine.pause();
+		}
+		return read(path);
+	};
+	const result = await b.engine.fullSync();
+	assert.equal(paused, true);
+	assert.equal(result.success, false);
+	assert.equal(result.downloaded, 0);
+	assert.equal(b.index.getLocalIndex().files[".prefs"], undefined);
+	assert.equal(b.vault.files.size, 0);
+	b.engine.resume();
+	await b.full();
+	await b.assertSettled({ ".prefs": "cloud" });
+});
+
+test("hidden inventory receives, backs up and preserves concurrent dotfiles across restarts", async (t) => {
+	const make = managedDevices(t);
+	for (const encrypted of [false, true]) {
+		const disk = new MemoryDisk();
+		const a = make(disk, "a", await codecFor(encrypted));
+		const b = make(disk, "b", await codecFor(encrypted));
+		const p = "folder/.prefs";
+		for (const d of [a, b]) {
+			const lookup = d.vault.getAbstractFileByPath.bind(d.vault);
+			d.vault.getAbstractFileByPath = (path) =>
+				path.includes("/.") || path.startsWith(".")
+					? null
+					: lookup(path);
+		}
+		a.vault.put(p, bytes("one"));
+		a.vault.put("anchor.md", bytes("anchor"));
+		await a.full();
+		assert.equal((await a.canonical()).files[p], undefined);
+		a.settings.syncHiddenFiles = true;
+		assert.equal((await a.full()).uploaded, 1);
+		b.settings.syncHiddenFiles = true;
+		b.vault.put(p, bytes("before"));
+		await b.full();
+		b.assertLocal(p, "one");
+		assert.ok(
+			[...b.vault.files.keys()].some((path) =>
+				path.includes("/overwritten/"),
+			),
+		);
+		b.vault.put(p, bytes("mine"));
+		a.vault.put(p, bytes("theirs"));
+		await a.full();
+		assert.equal((await b.full()).conflicts, 1);
+		await a.full();
+		const copies = [...a.vault.files.keys()].filter((path) =>
+			path.startsWith("folder/.prefs_conflict_"),
+		);
+		assert.equal(copies.length, 1);
+		a.assertLocal(copies[0]!, "mine");
+		assert.equal((await b.full()).conflicts, 0);
+		b.settings.syncHiddenFiles = false;
+		a.vault.put(p, bytes("later"));
+		await a.full();
+		await b.full();
+		b.assertLocal(p, "theirs");
+		b.settings.syncHiddenFiles = true;
+		await b.full();
+		b.assertLocal(p, "later");
+	}
+});
+
+test("explicit hidden folders converge while excluded copies survive on both sides", async (t) => {
+	const make = managedDevices(t);
+	for (const encrypted of [false, true]) {
+		const disk = new MemoryDisk();
+		const a = make(disk, "a", await codecFor(encrypted));
+		const b = make(disk, "b", await codecFor(encrypted));
+		const profile = `${a.vault.configDir}3`;
+		const selected = `${profile}/plugins/demo/main.js`;
+		const excluded = `${profile}/cache/item`;
+		const sibling = `${profile}0/local.md`;
+		for (const d of [a, b]) {
+			const lookup = d.vault.getAbstractFileByPath.bind(d.vault);
+			d.vault.getAbstractFileByPath = (path) =>
+				path.startsWith(".") ? null : lookup(path);
+		}
+		a.settings.syncHiddenFiles = true;
+		a.vault.put(excluded, bytes("original"), false);
+		await a.full();
+		const before = (await a.canonical()).files[excluded];
+		for (const d of [a, b]) {
+			d.settings.syncPatterns = ["**", profile];
+			d.settings.excludePatterns = [`${profile}/cache`];
+		}
+		a.settings.syncHiddenFiles = false;
+		b.settings.syncHiddenFiles = true;
+		a.vault.put(selected, bytes("first"), false);
+		a.vault.put(excluded, bytes("local"), false);
+		a.vault.put(sibling, bytes("private"), false);
+		assert.equal((await a.full()).uploaded, 1);
+		await b.full();
+		b.assertLocal(selected, "first");
+		b.assertLocal(excluded);
+		b.assertLocal(sibling);
+		assert.equal(b.index.getLocalIndex().files[excluded], undefined);
+		b.vault.put(selected, bytes("second"), false);
+		await b.full();
+		await a.full();
+		a.assertLocal(selected, "second");
+		a.assertLocal(excluded, "local");
+		for (const d of [a, b]) {
+			const result = await d.full();
+			assert.equal(
+				result.downloaded +
+					result.uploaded +
+					result.deleted +
+					result.conflicts,
+				0,
+			);
+		}
+		const after = await a.canonical();
+		assert.deepEqual(after.files[excluded], before);
+		assert.equal(after.files[sibling], undefined);
+		assert.deepEqual(
+			await a.client.downloadFile("vault/" + excluded),
+			bytes("original"),
+		);
+	}
+});
+
+test("hidden folders after replacement allow new and identical downloads without overwriting raw files", async (t) => {
+	const make = managedDevices(t);
+	for (const encrypted of [false, true]) {
+		const disk = new MemoryDisk();
+		const codec = await codecFor(encrypted);
+		const a = make(disk, "a", codec);
+		const b = make(disk, "b", await codecFor(encrypted));
+		a.vault.put("anchor.md", bytes("before"));
+		await a.full();
+		await b.full();
+		a.settings.syncHiddenFiles = true;
+		b.settings.syncHiddenFiles = true;
+		const same = ".aux/sub/same.md";
+		const added = ".aux/added.md";
+		const changed = ".aux/sub/changed.md";
+		for (const path of [same, added, changed, "anchor.md"]) {
+			a.vault.put(path, bytes("published"));
+		}
+		await seedForceEncryption(disk, a, codec);
+		assert.ok((await runConfirmedForce(a, "from_local")).success);
+		const canonical = await a.canonical();
+		const lookup = b.vault.getAbstractFileByPath.bind(b.vault);
+		b.vault.getAbstractFileByPath = (path) =>
+			path.startsWith(".aux") ? null : lookup(path);
+		b.vault.createFolder = async (path) => {
+			if (await b.vault.adapter.exists(path)) {
+				throw new Error("Folder already exists.");
+			}
+			b.vault.folder(path);
+		};
+		b.vault.put(same, bytes("published"));
+		b.vault.put(changed, bytes("local only"));
+		const partial = await b.engine.fullSync();
+		assert.equal(partial.errors[0]?.code, "epoch-decision-required");
+		b.assertLocal(changed, "local only");
+		b.assertLocal(added);
+		b.assertLocal("anchor.md", "before");
+		b.vault.remove(changed);
+		const retry = make(
+			disk,
+			"b",
+			await codecFor(encrypted),
+			b.vault,
+			b.crash(),
+		);
+		retry.settings.syncHiddenFiles = true;
+		assert.equal((await retry.full()).conflicts, 0);
+		assert.equal(retry.index.getObservedEpoch(), canonical.epoch);
+		for (const path of [same, added, changed]) {
+			retry.assertLocal(path, "published");
+		}
+		const next = await retry.full();
+		assert.equal(next.deleted + next.downloaded + next.uploaded, 0);
+		assert.deepEqual(await a.canonical(), canonical);
+		a.vault.put(added, bytes("updated remotely"));
+		a.vault.put(same, bytes("remote winner"));
+		retry.vault.put(same, bytes("local edit"));
+		retry.vault.put(changed, bytes("local update"));
+		await a.full();
+		const merged = await retry.full();
+		retry.assertLocal(added, "updated remotely");
+		retry.assertLocal(same, "remote winner");
+		assert.equal(merged.conflicts, 1);
+		await a.full();
+		a.assertLocal(changed, "local update");
+		const copies = [...a.vault.files.keys()].filter((path) =>
+			path.includes("_conflict_"),
+		);
+		assert.equal(copies.length, 1);
+		a.assertLocal(copies[0]!, "local edit");
+		assert.equal((await retry.full()).conflicts, 0);
+		assert.equal(await retry.adapter.fileExists(added), true);
+		a.vault.remove(added);
+		await a.full();
+		const trash = retry.vault.adapter.trashLocal;
+		retry.vault.adapter.trashLocal = async () => {
+			throw new Error("Temporary trash failure");
+		};
+		assert.equal((await retry.engine.fullSync()).success, false);
+		retry.vault.adapter.trashLocal = trash;
+		const resumed = make(
+			disk,
+			"b",
+			await codecFor(encrypted),
+			b.vault,
+			retry.crash(),
+		);
+		resumed.settings.syncHiddenFiles = true;
+		await resumed.full();
+		resumed.assertLocal(added);
+		resumed.assertLocal(`.trash/${added}`, "updated remotely");
+		resumed.vault.put(added, bytes("restored"));
+		await resumed.full();
+		await a.full();
+		a.assertLocal(added, "restored");
+	}
+});
+
+test("parallel downloads reuse a newly created Vault folder but reject a file in its place", async (t) => {
+	const make = managedDevices(t);
+	const disk = new MemoryDisk();
+	const a = make(disk, "a", null);
+	const b = make(disk, "b", null);
+	a.vault.put("anchor.md", bytes("initial"));
+	await a.full();
+	await b.full();
+	a.vault.put("group/one.md", bytes("first"));
+	a.vault.put("group/two.md", bytes("second"));
+	await a.full();
+	b.vault.createFolder = async (path) => {
+		b.vault.folder(path);
+		throw new Error("Folder already exists.");
+	};
+	await b.full();
+	b.assertLocal("group/one.md", "first");
+	b.assertLocal("group/two.md", "second");
+	b.vault.createFolder = async (path) => {
+		b.vault.put(path, bytes("late file"));
+		throw new Error("Folder already exists.");
+	};
+	a.vault.put("blocked/note.md", bytes("third"));
+	await a.full();
+	assert.equal((await b.engine.fullSync()).success, false);
+	b.assertLocal("blocked", "late file");
+	b.assertLocal("blocked/note.md");
+});
 
 test("ordinary full packs mixed downloads, preserves a late edit and stops new windows after timeout", async (t) => {
 	const disk = new MemoryDisk();
@@ -171,6 +629,27 @@ test("ordinary full rejects stale published bytes and verifies edits made direct
 		assert.equal((await b.engine.fullSync()).success, false);
 		b.assertLocal(path, "v2");
 		assert.deepEqual(await b.canonical(), before);
+		const savedBaseline = structuredClone(
+			b.index.getLocalIndex().files[path],
+		);
+		b.vault.adapter.writeBinary = async (target, content) =>
+			write(
+				target,
+				target.includes("/overwritten/")
+					? new ArrayBuffer(content.byteLength)
+					: content,
+			);
+		const refused = await b.engine.fullSync();
+		assert.equal(refused.failure?.code, "mandatory-backup-failed");
+		b.assertLocal(path, "v2");
+		assert.deepEqual(b.index.getLocalIndex().files[path], savedBaseline);
+		assert.deepEqual(await b.canonical(), before);
+		assert.equal(
+			[...b.vault.files.keys()].some((path) =>
+				path.includes("/overwritten/"),
+			),
+			false,
+		);
 		b.vault.adapter.writeBinary = write;
 		await b.full();
 		const backups = [...b.vault.files]
@@ -1018,8 +1497,8 @@ test("ordinary reception preserves partial baselines on final drift and rejects 
 				);
 				assert.equal(
 					moves,
-					failure === "canonical" ? 2 : 0,
-					"Only the independent desktop successor may commit",
+					failure === "canonical" ? 4 : 0,
+					"Only the independent desktop may reserve and publish the successor",
 				);
 			} else {
 				assert.equal(moves, 0);
@@ -1735,6 +2214,7 @@ test("canonical read sessions revalidate hashes and locks without sharing mutabl
 			}
 			const read = phone.index.createCanonicalReadSession();
 			const canonical = await read.load(true);
+			const expectedSignature = stableSerialize(canonical);
 			const originalSha = canonical.files["note.md"]!.sha256;
 			canonical.files["note.md"]!.sha256 = "caller mutation";
 			phone.index.getRemoteIndex().files["note.md"]!.sha256 =
@@ -1791,18 +2271,21 @@ test("canonical read sessions revalidate hashes and locks without sharing mutabl
 					await observe?.(method, endpoint, path);
 					metadata += Number(endpoint === "/v1/disk/resources");
 				};
-				await read(async (observation) => {
-					checked = true;
-					expired = observation;
-					await phone.index.assertRemoteScope(observation);
-					assert.equal(
-						await phone.index.isEncryptionManifestTokenCurrent(
-							validationToken,
-							observation,
-						),
-						true,
-					);
-				});
+				await read.assertUnchanged(
+					expectedSignature,
+					async (observation) => {
+						checked = true;
+						expired = observation;
+						await phone.index.assertRemoteScope(observation);
+						assert.equal(
+							await phone.index.isEncryptionManifestTokenCurrent(
+								validationToken,
+								observation,
+							),
+							true,
+						);
+					},
+				);
 				assert.equal(
 					checked,
 					true,
@@ -2316,6 +2799,12 @@ test("ordinary full rejects a late canonical load after pause or host stop witho
 					!path.includes(".obsidian-sync-index")
 				) {
 					armed = true;
+					// Compare all resources against the instant before revocation, after reservation.
+					remote.splice(
+						0,
+						remote.length,
+						...structuredClone([...disk.files]),
+					);
 				}
 				if (interrupted && ["PUT", "POST", "DELETE"].includes(method)) {
 					writesAfterStop++;
@@ -2550,6 +3039,51 @@ for (const encrypted of [false, true]) {
 		}
 	});
 
+	test(`${mode} a failed local listing isolates its subtree without acknowledging missing files`, async (t) => {
+		const make = managedDevices(t);
+		const disk = new MemoryDisk();
+		const codec = await codecFor(encrypted);
+		const a = make(disk, "a", codec);
+		const b = make(disk, "b", codec);
+		const path = "Notes/a.md";
+		a.vault.put(path, bytes("base"));
+		await a.full();
+		await b.full();
+		const revision = b.index.getLocalIndex().observedRevision;
+		a.vault.put(path, bytes("remote"));
+		a.vault.put("Notes2/in.md", bytes("incoming"));
+		await a.full();
+		b.vault.put("out.md", bytes("outgoing"));
+		const list = b.vault.adapter.list.bind(b.vault.adapter);
+		b.vault.adapter.list = async (dir) => {
+			if (dir === "Notes") {
+				throw new Error("Cannot list directory");
+			}
+			return list(dir);
+		};
+		const partial = await b.engine.fullSync();
+		assert.equal(partial.success, false);
+		assert.deepEqual(
+			partial.errors.map((error) => error.path),
+			["Notes"],
+		);
+		b.assertLocal(path, "base");
+		b.assertLocal("Notes2/in.md", "incoming");
+		assert.deepEqual(
+			await a.client.downloadFile("vault/out.md"),
+			bytes("outgoing"),
+		);
+		assert.equal(b.index.getLocalIndex().observedRevision, revision);
+		const c = make(disk, "b", codec, b.vault, b.crash());
+		c.vault.adapter.list = list;
+		const retry = await c.full();
+		assert.deepEqual(
+			[retry.downloaded, retry.uploaded, retry.deleted, retry.conflicts],
+			[1, 0, 0, 0],
+		);
+		c.assertLocal(path, "remote");
+	});
+
 	test(`${mode} absent foreign tombstones stay read-only across restart`, async (t) => {
 		const device = managedDevices(t);
 		const disk = new MemoryDisk();
@@ -2610,7 +3144,7 @@ for (const encrypted of [false, true]) {
 		b.vault.remove(unknown);
 		b.vault.folder(unknown);
 		assert.equal((await b.engine.fullSync()).success, false);
-		assert.equal(b.adapter.folderExists(unknown), true);
+		assert.equal(await b.adapter.folderExists(unknown), true);
 		assert.equal(writes, 0);
 		b.vault.remove(unknown);
 
@@ -2823,9 +3357,9 @@ for (const encrypted of [false, true]) {
 			await b.full();
 			await a.full();
 			await b.full();
-			const copies = b.adapter
-				.getAllSyncableFiles()
-				.filter(({ path }) => path.startsWith("Итог/Копия_conflict_"));
+			const copies = (await b.adapter.listSyncablePaths())
+				.filter((path) => path.startsWith("Итог/Копия_conflict_"))
+				.map((path) => ({ path }));
 			assert.equal(copies.length, 1);
 			const expected: Record<string, string> = {
 				"Итог/Копия.md": "online A edit",
@@ -2933,16 +3467,18 @@ for (const encrypted of [false, true]) {
 				a.start();
 				const uploadingSource =
 					await a.client.getPhysicalPath("vault/Source.md");
+				let attempted = false;
 				disk.beforeRequest = async (method, endpoint, path) => {
 					if (
 						method === "PUT" &&
 						endpoint === "/upload" &&
 						path === uploadingSource
 					) {
+						attempted = true;
 						a.vault.rename("Source.md", "Renamed.md");
 						a.vault.put("Renamed.md", bytes(targetText));
 						if (failBeforeBody) {
-							throw new Error(
+							throw new UploadRefused(
 								"Synthetic connection lost before user body",
 							);
 						}
@@ -2950,9 +3486,10 @@ for (const encrypted of [false, true]) {
 					if (
 						method === "PUT" &&
 						endpoint === "/upload" &&
+						attempted &&
 						path.includes(".lock.")
 					) {
-						throw new Error(
+						throw new UploadRefused(
 							"Synthetic connection lost before commit",
 						);
 					}
@@ -3265,7 +3802,7 @@ for (const encrypted of [false, true]) {
 									endpoint === "/upload" &&
 									path.includes(".lock.")
 								) {
-									throw new Error(
+									throw new UploadRefused(
 										"Synthetic failed adoption commit",
 									);
 								}
@@ -3426,3 +3963,1095 @@ for (const folder of [false, true]) {
 		assert.deepEqual(a.watcher.getDeferredEvents(), []);
 	});
 }
+
+/** Delay the first body for this target while other uploads proceed normally. */
+function delayUpload(
+	disk: MemoryDisk,
+	target: string,
+	loseResponse = false,
+	onDispatch?: () => void,
+) {
+	const request = disk.request.bind(disk);
+	let apply: (() => Promise<unknown>) | undefined;
+	const held = {
+		puts: 0,
+		async apply() {
+			assert.ok(apply);
+			await apply();
+		},
+	};
+	disk.request = async (params, accepted) => {
+		const url = new URL(params.url);
+		if (
+			params.method === "PUT" &&
+			url.pathname === "/upload" &&
+			url.searchParams.get("path") === target &&
+			++held.puts === 1
+		) {
+			onDispatch?.();
+			apply = () => request(params, true);
+			if (loseResponse) {
+				throw new Error("No response after dispatch");
+			}
+			return {
+				status: 202,
+				json: {},
+				arrayBuffer: new ArrayBuffer(0),
+				text: "",
+				headers: {},
+			};
+		}
+		return request(params, accepted);
+	};
+	return held;
+}
+
+test("accepted PUT survives JSON restart and a later edit without publishing invisible content", async (t) => {
+	const make = managedDevices(t);
+	for (const lostResponse of [false, true]) {
+		for (const encrypted of [false, true]) {
+			const disk = new MemoryDisk();
+			const a = make(disk, "a", await codecFor(encrypted));
+			const b = make(disk, "b", await codecFor(encrypted));
+			const path = "note.md";
+			a.vault.put(path, bytes("base"));
+			await a.full();
+			await b.full();
+			const target = await a.client.getPhysicalPath("vault/" + path);
+			let beforeResponse: ReturnType<typeof a.lastSaved> | undefined;
+			const held = delayUpload(disk, target, lostResponse, () => {
+				beforeResponse = a.lastSaved();
+			});
+			a.vault.put(path, bytes("first"));
+			const first = await a.engine.fullSync();
+			assert.equal(first.success, false);
+			assert.equal(first.failure?.code, "upload-pending");
+			assert.equal(
+				(await a.canonical()).files[path]?.sha256,
+				await computeSha256(bytes("base")),
+			);
+			await b.full();
+			const c = make(disk, "c", await codecFor(encrypted));
+			await c.full();
+			b.assertLocal(path, "base");
+			c.assertLocal(path, "base");
+			const pending = a.crash();
+			assert.equal(pending.pendingUploads?.length, 1);
+			assert.equal(
+				beforeResponse?.pendingUploads?.[0]?.id,
+				pending.pendingUploads?.[0]?.id,
+			);
+			assert.equal(
+				pending.pendingUploads?.[0]?.accepted,
+				lostResponse ? undefined : true,
+			);
+			a.vault.put(path, bytes("later"));
+			const next = make(
+				disk,
+				"a",
+				await codecFor(encrypted),
+				a.vault,
+				pending,
+			);
+			assert.equal(
+				(await next.engine.checkPendingUploads()).unresolved,
+				1,
+			);
+			if (!lostResponse) {
+				assert.equal((await next.engine.fullSync()).success, false);
+			}
+			assert.equal(held.puts, 1);
+			await held.apply();
+			const recovered = make(
+				disk,
+				"a",
+				await codecFor(encrypted),
+				a.vault,
+				next.crash(),
+			);
+			await recovered.full();
+			recovered.assertLocal(path, "later");
+			assert.equal(recovered.lastSaved().pendingUploads?.length ?? 0, 0);
+			await recovered.assertSettled({ [path]: "later" });
+		}
+	}
+});
+
+test("pending upload persistence failure or revocation before dispatch leaves no sent PUT", async (t) => {
+	const make = managedDevices(t);
+	for (const mode of ["failure", "revocation"]) {
+		const disk = new MemoryDisk();
+		let reject = true;
+		let atSave: import("./helpers/sync-flow").SavedDevice | undefined;
+		const a = make(
+			disk,
+			"a",
+			null,
+			undefined,
+			undefined,
+			{},
+			(snapshot) => {
+				if (
+					!reject ||
+					!snapshot.pendingUploads?.some(
+						(item) => item.kind === "file",
+					)
+				) {
+					return;
+				}
+				reject = false;
+				if (mode === "failure") {
+					throw new Error("synthetic storage failure");
+				}
+				atSave = structuredClone(snapshot);
+				a.client.setToken("synthetic-reconfigured");
+			},
+		);
+		a.vault.put("note.md", bytes("latest"));
+		const first = await a.engine.fullSync();
+		assert.equal(first.success, false);
+		assert.equal(reject, false);
+		assert.equal(disk.files.has("vault/note.md"), false);
+		const saved = a.crash();
+		assert.equal(saved.pendingUploads, undefined);
+		if (mode === "revocation") {
+			assert.ok(atSave);
+			const interrupted = make(disk, "a", null, a.vault, atSave);
+			for (let i = 0; i < 5; i++) {
+				assert.equal(
+					(await interrupted.engine.checkPendingUploads()).unresolved,
+					1,
+				);
+			}
+			assert.equal(disk.files.has("vault/note.md"), false);
+			await interrupted.full();
+			await interrupted.assertSettled({ "note.md": "latest" });
+			continue;
+		}
+		const restarted = make(disk, "a", null, a.vault, saved);
+		await restarted.full();
+		await restarted.assertSettled({ "note.md": "latest" });
+	}
+});
+
+test("pending move across a filter boundary preserves the only source", async (t) => {
+	const make = managedDevices(t);
+	for (const encrypted of [false, true]) {
+		for (const [from, to] of [
+			["a.md", "skip/a.md"],
+			["a.md", ".hidden/a.md"],
+			["skip/a.md", "a.md"],
+		] as const) {
+			const disk = new MemoryDisk(),
+				codec = await codecFor(encrypted),
+				a = make(disk, "a", codec),
+				b = make(disk, "b", codec);
+			a.settings.syncHiddenFiles = true;
+			b.settings.excludePatterns = ["skip/**"];
+			a.vault.put(from, bytes("one"));
+			await a.full();
+			await b.full();
+			const source = await a.client.getPhysicalPath("vault/" + from),
+				target = await a.client.getPhysicalPath("vault/" + to);
+			a.vault.rename(from, to);
+			disk.beforeRequest = async (method, _endpoint, path) => {
+				if (path === target && method !== "GET") {
+					throw new Error("interrupt");
+				}
+			};
+			await a.engine.renameFile(from, to).catch(() => undefined);
+			disk.beforeRequest = undefined;
+			const before = await b.canonical(),
+				move = Object.values(before.moves).find((m) => m.pending);
+			assert.ok(move);
+			const action = b.index.enqueuePhysicalAction(
+				"delete-remote",
+				from,
+				{
+					canonicalRevision: before.revision,
+					expectedFingerprint: before.files[from]?.remoteFingerprint,
+					origin: "exact-delete",
+				},
+			);
+			if (b.adapter.shouldSync(from)) {
+				await b.engine.deleteRemoteFile(from);
+				assert.ok(disk.files.has(source));
+				assert.ok(
+					b.index
+						.getPendingPhysicalActions()
+						.some((candidate) => candidate.id === action.id),
+				);
+			}
+			const result = await b.engine.fullSync();
+			assert.equal(result.success, false);
+			assert.ok(disk.files.has(source));
+			assert.ok(!disk.files.has(target));
+			assert.ok((await b.canonical()).moves[move.id]?.pending);
+			assert.ok(
+				b.index
+					.getPendingPhysicalActions()
+					.some((candidate) => candidate.id === action.id),
+			);
+			await a.full();
+			await b.full();
+			assert.ok(!disk.files.has(source));
+			assert.ok(disk.files.has(target));
+			a.assertLocal(to, "one");
+			assert.ok(!(await b.canonical()).moves[move.id]?.pending);
+			if (!b.adapter.shouldSync(from)) {
+				b.settings.excludePatterns = [];
+				await b.full();
+			}
+			assert.deepEqual(b.index.getPendingPhysicalActions(), []);
+		}
+	}
+});
+
+test("accepted PUT settles before watcher renames without restarting", async (t) => {
+	const make = managedDevices(t);
+	for (const encrypted of [true, false]) {
+		for (const edit of ["unchanged", "later", "delete", "lost"]) {
+			const disk = new MemoryDisk(),
+				a = make(disk, "a", await codecFor(encrypted));
+			const path = "note.md";
+			a.vault.put(path, bytes("base"));
+			a.vault.put("other.md", bytes("other"));
+			await a.full();
+			const raw = await a.client.getPhysicalPath("vault/" + path);
+			const held = delayUpload(disk, raw, edit === "lost");
+			a.vault.put(path, bytes("first"));
+			const first = await a.engine.fullSync();
+			assert.equal(first.failure?.code, "upload-pending");
+			a.settings.debounceDelay = 60000;
+			a.start();
+			a.vault.rename("other.md", "moved.md");
+			if (edit === "delete") {
+				a.vault.remove(path);
+			} else if (edit === "later") {
+				a.vault.put(path, bytes("later"));
+			}
+			await a.saved();
+			if (edit !== "lost") {
+				await held.apply();
+				const resource = await a.client.getLogicalResource(
+					"vault/" + path,
+				);
+				assert.equal(
+					resource?.sha256 === (await computeSha256(bytes("first"))),
+					!encrypted,
+				);
+			}
+			await a.full();
+			assert.equal(
+				held.puts,
+				edit === "later" || edit === "lost" ? 2 : 1,
+			);
+			assert.deepEqual(a.index.uploadStore.getPendingUploads(), []);
+			assert.deepEqual(a.watcher.getDeferredEvents(), []);
+			assert.deepEqual(a.index.getPendingMutations(), []);
+			await a.assertSettled({
+				...(edit === "delete"
+					? {}
+					: { [path]: edit === "later" ? "later" : "first" }),
+				"moved.md": "other",
+			});
+		}
+	}
+});
+
+test("checking a legacy operation leaves reconciliation to full sync", async (t) => {
+	const make = managedDevices(t);
+	for (const encrypted of [false, true]) {
+		const disk = new MemoryDisk();
+		const codec = await codecFor(encrypted);
+		const a = make(disk, "a", codec);
+		const path = "note.md";
+		a.vault.put(path, bytes("base"));
+		await a.full();
+		const before = await a.canonical();
+		const raw = await a.client.getPhysicalPath("vault/" + path);
+		const request = disk.request.bind(disk);
+		const id = crypto.randomUUID();
+		disk.request = async (params, accepted) => {
+			const response = await request(params, accepted);
+			const url = new URL(params.url);
+			if (url.pathname.endsWith("/operations/" + id)) {
+				return { ...response, status: 200, json: { status: "failed" } };
+			}
+			if (url.pathname.endsWith("/resources/upload")) {
+				response.json.operation_id = id;
+			}
+			return response;
+		};
+		const held = delayUpload(disk, raw, true);
+		a.vault.put(path, bytes("first"));
+		assert.equal(
+			(await a.engine.fullSync()).failure?.code,
+			"upload-pending",
+		);
+		const saved = a.crash();
+		const pending = saved.pendingUploads?.[0];
+		assert.ok(pending);
+		assert.equal(pending.providerOperationId, undefined);
+		pending.providerOperationId = id;
+		const next = make(disk, "a", codec, a.vault, saved);
+		next.vault.put(path, bytes("later"));
+		next.vault.put("other.md", bytes("other"));
+		assert.equal((await next.engine.checkPendingUploads()).unresolved, 1);
+		assert.equal(held.puts, 1);
+		const after = await next.canonical();
+		assert.deepEqual(after.files, before.files);
+		assert.deepEqual(after.appliedMutationSeq, before.appliedMutationSeq);
+		assert.equal(after.uploadIntents?.[0]?.id, pending.id);
+		assert.deepEqual(
+			next.index.getPendingMutations(),
+			saved.pendingMutations,
+		);
+		await next.full();
+		assert.equal(held.puts, 2);
+		await next.assertSettled({ "note.md": "later", "other.md": "other" });
+		assert.equal(next.lastSaved().pendingUploads, undefined);
+	}
+});
+
+test("lost PUT retries current content on the next full sync after restart", async (t) => {
+	const make = managedDevices(t);
+	for (const encrypted of [false, true]) {
+		const disk = new MemoryDisk();
+		const codec = await codecFor(encrypted);
+		const a = make(disk, "a", codec);
+		const path = "note.md";
+		a.vault.put(path, bytes("base"));
+		await a.full();
+		const held = delayUpload(
+			disk,
+			await a.client.getPhysicalPath("vault/" + path),
+			true,
+		);
+		a.vault.put(path, bytes("new"));
+		assert.equal(
+			(await a.engine.fullSync()).failure?.code,
+			"upload-pending",
+		);
+		assert.equal(held.puts, 1);
+		const next = make(disk, "a", codec, a.vault, a.crash());
+		await next.full();
+		await next.assertSettled({ [path]: "new" });
+		assert.equal(next.lastSaved().pendingUploads, undefined);
+		assert.equal((await next.full()).uploaded, 0);
+		assert.equal(held.puts, 2);
+	}
+});
+
+test(
+	"watcher reconciles a lost PUT with a peer edit before uploading again",
+	{ timeout: 10000 },
+	async (t) => {
+		const make = managedDevices(t);
+		for (const encrypted of [false, true]) {
+			const disk = new MemoryDisk();
+			const a = make(disk, "a", await codecFor(encrypted));
+			const b = make(disk, "b", await codecFor(encrypted));
+			const path = "note.md";
+			a.vault.put(path, bytes("base"));
+			await a.full();
+			await b.full();
+			const held = delayUpload(
+				disk,
+				await a.client.getPhysicalPath("vault/" + path),
+				true,
+			);
+			a.vault.put(path, bytes("first"));
+			assert.equal(
+				(await a.engine.fullSync()).failure?.code,
+				"upload-pending",
+			);
+			b.vault.put(path, bytes("peer"));
+			await b.full();
+			const result = new Promise<number>((resolve, reject) => {
+				a.watcher.setFullSyncRequestCallback(() =>
+					a.full().then((r) => resolve(r.conflicts), reject),
+				);
+			});
+			a.start();
+			a.vault.put(path, bytes("latest"));
+			await a.drain();
+			assert.equal(await result, 1);
+			const copy = [...a.vault.files.keys()].find((p) =>
+				p.startsWith("note_conflict_"),
+			);
+			assert.ok(copy);
+			await a.assertSettled({ [path]: "peer", [copy]: "latest" });
+			assert.equal(held.puts, 2);
+		}
+	},
+);
+
+test("late accepted upload preserves a recoverable published version", async (t) => {
+	const make = managedDevices(t);
+	for (const encrypted of [false, true]) {
+		for (const force of [false, true]) {
+			const disk = new MemoryDisk(),
+				codec = await codecFor(encrypted),
+				a = make(disk, "a", codec),
+				b = make(disk, "b", codec);
+			const path = "note.md";
+			a.vault.put(path, bytes("old"));
+			if (!force) {
+				a.vault.put("remove.md", bytes("sibling"));
+			}
+			await a.full();
+			await b.full();
+			const raw = await a.client.getPhysicalPath("vault/" + path);
+			a.vault.put(path, bytes("late A"));
+			const held = delayUpload(disk, raw);
+			assert.equal(
+				(await a.engine.fullSync()).failure?.code,
+				"upload-pending",
+			);
+			b.vault.put(path, bytes("version B"));
+			if (force) {
+				await seedForceEncryption(disk, b, codec);
+				assert.ok((await runConfirmedForce(b, "from_local")).success);
+			} else {
+				await b.full();
+			}
+			await held.apply();
+			const result = await b.full();
+			assert.equal(result.conflicts, 1);
+			const copy = [...b.vault.files.keys()].find((p) =>
+				p.startsWith("note_conflict_"),
+			);
+			assert.ok(copy);
+			assert.equal(
+				[...b.vault.files.keys()].some((p) =>
+					p.includes("/overwritten/"),
+				),
+				false,
+			);
+			const restarted = make(disk, "b", codec, b.vault, b.crash());
+			const repeat = await restarted.full();
+			assert.equal(
+				repeat.uploaded + repeat.downloaded + repeat.conflicts,
+				0,
+			);
+			const expected = { [path]: "version B", [copy]: "late A" };
+			await restarted.assertSettled(
+				force ? expected : { ...expected, "remove.md": "sibling" },
+			);
+			if (!force) {
+				const returning = make(disk, "a", codec, a.vault, a.crash());
+				returning.settings.debounceDelay = 60000;
+				returning.start();
+				returning.vault.remove("remove.md");
+				await returning.saved();
+				await returning.full();
+				assert.deepEqual(returning.watcher.getDeferredEvents(), []);
+				assert.deepEqual(
+					returning.index.uploadStore.getPendingUploads(),
+					[],
+				);
+				await returning.assertSettled(expected);
+				assert.equal(
+					[...returning.vault.files.keys()].some((p) =>
+						p.includes("/overwritten/"),
+					),
+					false,
+				);
+			}
+		}
+	}
+});
+
+test("late upload leaves unrelated work available and preserves subsequent edits", async (t) => {
+	const make = managedDevices(t);
+	for (const encrypted of [false, true]) {
+		for (const mode of ["observer", "watcher", "direct"]) {
+			const disk = new MemoryDisk(),
+				codec = await codecFor(encrypted);
+			const a = make(disk, "a", codec),
+				b = make(disk, "b", codec),
+				c = make(disk, "c", codec);
+			const path = ".aux/note.md";
+			a.settings.syncHiddenFiles =
+				b.settings.syncHiddenFiles =
+				c.settings.syncHiddenFiles =
+					true;
+			a.vault.put(path, bytes("old"));
+			await a.full();
+			await b.full();
+			await c.full();
+			const raw = await a.client.getPhysicalPath("vault/" + path);
+			const held = delayUpload(disk, raw, true);
+			a.vault.put(path, bytes("late"));
+			assert.equal((await a.engine.fullSync()).success, false);
+			b.vault.put(path, bytes("published"));
+			await b.full();
+			if (mode === "direct") {
+				await b.client.uploadFile("vault/" + path, bytes("external"));
+				assert.equal((await b.full()).conflicts, 0);
+				await b.assertSettled({ [path]: "external" });
+				continue;
+			}
+			if (mode === "observer") {
+				await held.apply();
+				c.vault.put("other.md", bytes("other"));
+				assert.equal((await c.engine.fullSync()).success, false);
+				assert.equal(
+					(await c.canonical()).files[path]?.sha256,
+					await computeSha256(bytes("published")),
+				);
+				assert.deepEqual(
+					await c.client.downloadFile("vault/other.md"),
+					bytes("other"),
+				);
+			} else {
+				b.start();
+				b.vault.put(path, bytes("newer"));
+				b.vault.put("other.md", bytes("other"));
+				disk.beforeRequest = async (_method, endpoint, target) => {
+					if (
+						endpoint.endsWith("/resources/upload") &&
+						target === raw
+					) {
+						disk.beforeRequest = undefined;
+						await held.apply();
+					}
+				};
+				await b.drain();
+				assert.deepEqual(
+					await b.client.downloadFile("vault/" + path),
+					bytes("late"),
+				);
+			}
+			assert.equal((await b.full()).conflicts, 1);
+			const copy = [...b.vault.files.keys()].find((p) =>
+				p.includes("_conflict_"),
+			);
+			assert.ok(copy);
+			const repeat = await b.full();
+			assert.equal(
+				repeat.uploaded + repeat.downloaded + repeat.conflicts,
+				0,
+			);
+			await b.assertSettled({
+				[path]: mode === "observer" ? "published" : "newer",
+				[copy]: "late",
+				"other.md": "other",
+			});
+		}
+	}
+});
+
+test("full counts both late versions when only one published file has a local edit", async (t) => {
+	const make = managedDevices(t);
+	const disk = new MemoryDisk();
+	const a = make(disk, "a", null),
+		b = make(disk, "b", null),
+		c = make(disk, "c", null);
+	a.vault.put("one.md", bytes("base"));
+	a.vault.put("two.md", bytes("base"));
+	await a.full();
+	await b.full();
+	await c.full();
+	const first = delayUpload(disk, "vault/one.md", true);
+	a.vault.put("one.md", bytes("old A"));
+	assert.equal((await a.engine.fullSync()).success, false);
+	const second = delayUpload(disk, "vault/two.md");
+	b.vault.put("two.md", bytes("old B"));
+	assert.equal((await b.engine.fullSync()).success, false);
+	c.vault.put("one.md", bytes("published"));
+	c.vault.put("two.md", bytes("published"));
+	await c.full();
+	c.vault.put("two.md", bytes("new edit"));
+	await first.apply();
+	await second.apply();
+	const result = await c.full();
+	const copies = [...c.vault.files.keys()].filter((path) =>
+		path.includes("_conflict_"),
+	);
+	assert.equal(copies.length, 2);
+	assert.equal(result.conflicts, copies.length);
+	assert.equal((await c.full()).conflicts, 0);
+});
+
+test("a late body before metadata or a rejected 201 cannot displace the published winner", async (t) => {
+	const make = managedDevices(t);
+	for (const encrypted of [false, true]) {
+		for (const race of ["before-stamp", "rejected-201", "identical-202"]) {
+			if (encrypted && race === "identical-202") {
+				continue;
+			}
+			const disk = new MemoryDisk();
+			const codec = await codecFor(encrypted);
+			const a = make(disk, "a", codec);
+			const b = make(disk, "b", codec);
+			const path = "note.md";
+			const raw = await a.client.getPhysicalPath("vault/" + path);
+			a.vault.put(path, bytes("base"));
+			await a.full();
+			await b.full();
+			a.vault.put(path, bytes("late"));
+			b.vault.put(path, bytes("winner"));
+			if (race === "rejected-201") {
+				disk.beforeRequest = async (method, endpoint, target) => {
+					if (
+						method === "PUT" &&
+						endpoint === "/upload" &&
+						target === raw
+					) {
+						disk.beforeRequest = undefined;
+						await b.full();
+					}
+				};
+				assert.equal((await a.engine.fullSync()).success, false);
+			} else if (race === "before-stamp") {
+				const held = delayUpload(disk, raw);
+				assert.equal(
+					(await a.engine.fullSync()).failure?.code,
+					"upload-pending",
+				);
+				disk.afterRequest = async (method, endpoint, target) => {
+					if (
+						method === "PUT" &&
+						endpoint === "/upload" &&
+						target === raw
+					) {
+						disk.afterRequest = undefined;
+						await held.apply();
+					}
+				};
+				await b.full();
+				assert.deepEqual(
+					await b.client.downloadFile("vault/" + path),
+					bytes("winner"),
+				);
+			} else {
+				const held = delayUpload(disk, raw, false, () => {
+					disk.files.set(raw, bytes("late"));
+				});
+				await a.full();
+				b.vault.put(path, bytes("base"));
+				await b.full();
+				b.vault.put(path, bytes("winner"));
+				await b.full();
+				await held.apply();
+			}
+			await b.full();
+			const copy = [...b.vault.files.keys()].find((name) =>
+				name.includes("_conflict_"),
+			);
+			assert.ok(copy);
+			await b.assertSettled({ [path]: "winner", [copy]: "late" });
+			assert.equal((await b.full()).conflicts, 0);
+		}
+	}
+});
+
+test("a lost exclusive backup cannot authorize Force or block ordinary sync after restart", async (t) => {
+	const make = managedDevices(t);
+	const disk = new MemoryDisk();
+	const a = make(disk, "a", null);
+	a.vault.put("note.md", bytes("base"));
+	await a.full();
+	a.vault.put("note.md", bytes("edit"));
+	let beforeResponse: ReturnType<typeof a.lastSaved> | undefined;
+	disk.beforeRequest = async (method, endpoint, path) => {
+		if (
+			method === "PUT" &&
+			endpoint === "/upload" &&
+			path.startsWith("vault/.backup/")
+		) {
+			beforeResponse = a.lastSaved();
+			throw new Error("archive lost");
+		}
+	};
+	await assert.rejects(runConfirmedForce(a, "from_local", true));
+	assert.equal(beforeResponse?.pendingUploads?.[0]?.kind, "archive");
+	assert.equal(a.lastSaved().pendingUploads, undefined);
+	assert.deepEqual(disk.files.get("vault/note.md"), bytes("base"));
+	disk.beforeRequest = undefined;
+	a.crash();
+	const restarted = make(disk, "a", null, a.vault, beforeResponse);
+	await restarted.client.recoverPendingUploads();
+	assert.equal(restarted.lastSaved().pendingUploads, undefined);
+	await restarted.full();
+	await restarted.assertSettled({ "note.md": "edit" });
+});
+
+test("rejected overwrite and unused reservation survive restart without a false late conflict", async (t) => {
+	const make = managedDevices(t);
+	for (const encrypted of [false, true]) {
+		const disk = new MemoryDisk();
+		const codec = await codecFor(encrypted);
+		let a = make(disk, "a", codec);
+		a.index.getLocalIndex().remoteScope = {
+			remotePath: "vault",
+			rootResourceId: disk.identity + ":vault",
+		};
+		const paths = ["accepted.md", "body.md", "link.md", "quota.md"];
+		for (const path of paths) {
+			a.vault.put(path, bytes("base"));
+		}
+		await a.full();
+		const body = await a.client.getPhysicalPath("vault/body.md");
+		const link = await a.client.getPhysicalPath("vault/link.md");
+		const quota = await a.client.getPhysicalPath("vault/quota.md");
+		disk.beforeRequest = async (method, endpoint, path) => {
+			if (method === "PUT" && path === quota) {
+				throw new UploadRefused("insufficient storage", 507);
+			}
+			if (method === "PUT" && path === body) {
+				throw new UploadRefused("rejected");
+			}
+			if (endpoint.endsWith("/resources/upload") && path === link) {
+				throw new Error("no upload link");
+			}
+		};
+		for (const path of paths) {
+			a.vault.put(path, bytes("second"));
+		}
+		assert.equal((await a.engine.fullSync()).success, false);
+		disk.beforeRequest = undefined;
+		assert.equal((await a.canonical()).uploadIntents?.length, paths.length);
+		assert.deepEqual(
+			await a.client.downloadFile("vault/accepted.md"),
+			bytes("second"),
+		);
+		a = make(disk, "a", codec, a.vault, a.crash());
+		await a.full();
+		for (const path of paths) {
+			a.vault.put(path, bytes("third"));
+		}
+		await a.full();
+		for (const path of paths) {
+			await a.client.uploadFile("vault/" + path, bytes("second"));
+		}
+		assert.equal((await a.full()).conflicts, 0);
+		await a.assertSettled(
+			Object.fromEntries(paths.map((path) => [path, "second"])),
+		);
+		assert.equal((await a.canonical()).uploadIntents, undefined);
+	}
+});
+
+test("failed journal handoff blocks the body and permits cleanup after restart", async (t) => {
+	const make = managedDevices(t);
+	const disk = new MemoryDisk();
+	let blocked = false;
+	let a = make(disk, "a", null, undefined, undefined, {}, (snapshot) => {
+		if (
+			snapshot.pendingUploads?.some((item) => item.kind === "file") &&
+			snapshot.localState.files["note.md"]
+		) {
+			blocked = true;
+			throw new Error("cannot persist dispatch");
+		}
+	});
+	a.index.getLocalIndex().remoteScope = {
+		remotePath: "vault",
+		rootResourceId: disk.identity + ":vault",
+	};
+	a.vault.put("note.md", bytes("base"));
+	await a.full();
+	let prepared: string | undefined;
+	disk.beforeRequest = async (_method, endpoint, path) => {
+		if (
+			endpoint.endsWith("/resources/upload") &&
+			path === "vault/note.md"
+		) {
+			prepared =
+				a.lastSaved().localState.uploadRetirements?.entries[0]?.id;
+		}
+	};
+	a.vault.put("note.md", bytes("edit"));
+	assert.equal((await a.engine.fullSync()).success, false);
+	disk.beforeRequest = undefined;
+	assert.ok(blocked && prepared);
+	assert.equal((await a.canonical()).uploadIntents?.[0]?.id, prepared);
+	assert.deepEqual(
+		await a.client.downloadFile("vault/note.md"),
+		bytes("base"),
+	);
+	a = make(disk, "a", null, a.vault, a.crash());
+	await a.full();
+	await a.assertSettled({ "note.md": "edit" });
+	assert.equal((await a.canonical()).uploadIntents, undefined);
+	assert.equal(a.lastSaved().localState.uploadRetirements, undefined);
+});
+
+test("repeated lost overwrites keep bounded evidence of the oldest write", async (t) => {
+	const make = managedDevices(t),
+		disk = new MemoryDisk(),
+		a = make(disk, "a", null),
+		b = make(disk, "b", null);
+	const path = "note.md";
+	a.vault.put(path, bytes("old"));
+	await a.full();
+	await b.full();
+	// Compaction inherits the ID of B's refused attempt, but also represents A's delayed body.
+	b.vault.put(path, bytes("published"));
+	disk.beforeRequest = async (method, endpoint, target) => {
+		if (
+			method === "PUT" &&
+			endpoint === "/upload" &&
+			target === "vault/" + path
+		) {
+			throw new UploadRefused("rejected");
+		}
+	};
+	assert.equal((await b.engine.fullSync()).success, false);
+	disk.beforeRequest = undefined;
+	let first: ReturnType<typeof delayUpload> | undefined;
+	for (let n = 0; n < 12; n++) {
+		const held = delayUpload(disk, "vault/" + path, true);
+		first ??= held;
+		a.vault.put(path, bytes("lost" + n));
+		assert.equal((await a.engine.fullSync()).success, false);
+		assert.equal(held.puts, 1);
+	}
+	await b.full();
+	const entries = (await b.canonical()).uploadIntents!;
+	assert.ok(
+		entries.length <= 9 && entries.some((item) => item.sha256 === null),
+	);
+	await first!.apply();
+	assert.equal((await b.full()).conflicts, 1);
+	const copy = [...b.vault.files.keys()].find((p) =>
+		p.includes("_conflict_"),
+	);
+	assert.ok(copy);
+	await b.assertSettled({ [path]: "published", [copy]: "lost0" });
+});
+
+test("pending user upload permits independent new downloads only", async (t) => {
+	const make = managedDevices(t);
+	for (const encrypted of [false, true]) {
+		const disk = new MemoryDisk(),
+			codec = await codecFor(encrypted),
+			a = make(disk, "a", codec),
+			b = make(disk, "b", codec);
+		a.index.getLocalIndex().remoteScope = {
+			remotePath: "vault",
+			rootResourceId: disk.identity + ":vault",
+		};
+		for (const p of ["first.md", "second.md", "existing.md"]) {
+			a.vault.put(p, bytes("before"));
+		}
+		await a.full();
+		await b.full();
+		const request = disk.request.bind(disk);
+		const paths = new Set(
+			await Promise.all(
+				["first.md", "second.md"].map((p) =>
+					a.client.getPhysicalPath("vault/" + p),
+				),
+			),
+		);
+		const held = new Map<string, () => Promise<unknown>>();
+		const bothSent = deferred();
+		disk.request = async (p, x) => {
+			const u = new URL(p.url);
+			if (
+				p.method === "PUT" &&
+				u.pathname === "/upload" &&
+				paths.has(u.searchParams.get("path")!)
+			) {
+				held.set(u.searchParams.get("path")!, () => request(p, true));
+				if (held.size === 2) {
+					bothSent.resolve();
+				}
+				await bothSent.promise;
+				return {
+					status: 202,
+					json: {},
+					text: "",
+					headers: {},
+					arrayBuffer: new ArrayBuffer(0),
+				};
+			}
+			return request(p, x);
+		};
+		for (const p of ["first.md", "second.md"]) {
+			a.vault.put(p, bytes("after"));
+		}
+		assert.equal(
+			(await a.engine.fullSync()).failure?.code,
+			"upload-pending",
+		);
+		disk.request = request;
+		const snap = a.crash();
+		assert.equal(snap.pendingUploads?.length, 2);
+		b.settings.syncHiddenFiles = true;
+		b.vault.put("existing.md", bytes("changed"));
+		b.vault.put("notes/new.md", bytes("new"));
+		b.vault.put(".aux/alias.md", bytes("remote"));
+		b.vault.put(".aux/excluded", bytes("hidden"));
+		await b.full();
+		await held.get(snap.pendingUploads[1]!.path)!();
+		const restarted = make(disk, "a", codec, a.vault, snap);
+		await seedForceEncryption(disk, restarted, codec);
+		if (encrypted) {
+			const manifest = await restarted.index.downloadEncryptionManifest();
+			assert.ok(manifest);
+			restarted.settings.encryptionRevision = manifest.revision;
+			restarted.settings.encryptionSalt = manifest.salt;
+			restarted.settings.encryptionProfileId = "hardened";
+		}
+		const writes: string[] = [];
+		disk.beforeRequest = async (method) => {
+			if (method !== "GET") {
+				writes.push(method);
+			}
+		};
+		const beforeRevision = restarted.index.getObservedRevision();
+		const report = await restarted.engine.checkPendingUploads();
+		assert.equal(report.confirmed, 1);
+		assert.equal(report.unresolved, 1);
+		assert.deepEqual(restarted.lastSaved().pendingUploads, [
+			snap.pendingUploads[0],
+		]);
+		assert.equal(report.canReceiveNew, true);
+		restarted.engine.pause();
+		await assert.rejects(restarted.engine.receiveNewFilesWhilePending());
+		restarted.engine.resume();
+		restarted.start();
+		const received = await restarted.engine.receiveNewFilesWhilePending();
+		assert.equal(received.downloaded, 1);
+		assert.equal(received.unresolved, 1);
+		restarted.assertLocal("notes/new.md", "new");
+		restarted.assertLocal("existing.md", "before");
+		restarted.assertLocal(".aux/excluded");
+		assert.equal(
+			(await restarted.engine.receiveNewFilesWhilePending()).downloaded,
+			0,
+		);
+		restarted.settings.syncHiddenFiles = true;
+		const lookup = restarted.vault.getAbstractFileByPath.bind(
+			restarted.vault,
+		);
+		restarted.vault.getAbstractFileByPath = (path) =>
+			path.startsWith(".aux") ? null : lookup(path);
+		restarted.vault.put(".aux/Alias.md", bytes("original"), false);
+		const read = restarted.client.downloadStableLogicalFile.bind(
+			restarted.client,
+		);
+		restarted.client.downloadStableLogicalFile = async (...args) => {
+			const file = await read(...args);
+			if (args[0] === "vault/.aux/excluded") {
+				restarted.vault.put(".aux/excluded", bytes("local"), false);
+			}
+			return file;
+		};
+		await assert.rejects(restarted.engine.receiveNewFilesWhilePending());
+		restarted.assertLocal(".aux/excluded", "local");
+		restarted.assertLocal(".aux/Alias.md", "original");
+		restarted.assertLocal(".aux/alias.md");
+		restarted.watcher.stop();
+		restarted.client.downloadStableLogicalFile = read;
+		restarted.settings.syncHiddenFiles = false;
+		assert.equal(restarted.index.getObservedRevision(), beforeRevision);
+		assert.deepEqual(writes, []);
+		assert.equal(
+			(await restarted.engine.fullSync()).failure?.code,
+			"upload-pending",
+		);
+		disk.beforeRequest = undefined;
+		await held.get(snap.pendingUploads[0]!.path)!();
+		await restarted.full();
+		restarted.assertLocal("existing.md", "changed");
+		assert.equal(restarted.index.uploadStore.getPendingUploads().length, 0);
+	}
+});
+
+test("remaining local folder blocks a file with the same exact path", async (t) => {
+	const make = managedDevices(t);
+	for (const encrypted of [false, true]) {
+		for (const fail of [true, false]) {
+			const disk = new MemoryDisk(),
+				codec = await codecFor(encrypted),
+				a = make(disk, "a", codec),
+				b = make(disk, "b", codec);
+			const p = "Name.md";
+			a.vault.put(p + "/note.md", bytes("old"));
+			await a.full();
+			await b.full();
+			if (fail) {
+				b.vault.adapter.rmdir = async () => {
+					throw Object.assign(Error(), { code: "ERR_FS_EISDIR" });
+				};
+			}
+			const folderRaw = await a.client.getPhysicalPath("vault/" + p);
+			a.vault.remove(p);
+			await a.full();
+			await b.full();
+			if (disk.folders.has(folderRaw)) {
+				assert.ok(
+					![...disk.files.keys()].some((k) =>
+						k.startsWith(folderRaw + "/"),
+					),
+				);
+				await a.client.deleteResource(folderRaw, false, true);
+			}
+			a.vault.put(p, bytes("new"));
+			await a.full();
+			if (fail) {
+				for (let i = 0; i < 2; i++) {
+					const x = await b.engine.fullSync();
+					assert.equal(x.failure?.code, "local-folder-blocks-file");
+					assert.equal(x.failure?.path, p);
+					assert.ok(b.vault.entries.get(p));
+				}
+				b.vault.remove(p);
+			}
+			await b.full();
+			b.assertLocal(p, "new");
+		}
+	}
+});
+
+test("completed upload superseded before restart preserves the newer revision", async (t) => {
+	const make = managedDevices(t);
+	for (const encrypted of [false, true]) {
+		const disk = new MemoryDisk(),
+			codec = await codecFor(encrypted),
+			a = make(disk, "a", codec),
+			b = make(disk, "b", codec);
+		const path = "lost.md";
+		a.vault.put(path, bytes("old"));
+		await a.full();
+		await b.full();
+		a.vault.put(path, bytes("first"));
+		const raw = await a.client.getPhysicalPath("vault/" + path);
+		const held = delayUpload(disk, raw);
+		assert.equal(
+			(await a.engine.fullSync()).failure?.code,
+			"upload-pending",
+		);
+		const snap = a.crash();
+		await held.apply();
+		await b.full();
+		b.assertLocal(path, "first");
+		b.vault.put(path, bytes("newer"));
+		await b.full();
+		const after = structuredClone(disk.files);
+		const next = make(disk, "a", codec, a.vault, snap);
+		next.vault.put(path, bytes("next local edit"));
+		for (let i = 0; i < 4; i++) {
+			assert.equal(
+				(await next.engine.checkPendingUploads()).unresolved,
+				1,
+			);
+		}
+		assert.equal(
+			(await next.engine.fullSync()).failure?.code,
+			"upload-pending",
+		);
+		next.assertLocal(path, "next local edit");
+		assert.deepEqual(disk.files, after);
+		assert.deepEqual(
+			next.index.uploadStore.getPendingUploads(),
+			snap.pendingUploads,
+		);
+	}
+});

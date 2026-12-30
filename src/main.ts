@@ -17,11 +17,13 @@ import type { RemoteAuthorityObservation } from "./sync/canonical/manager";
 import type { OperationBackupChoice } from "./backup/operation-backup-choice";
 import type { EncryptionReadyOptions } from "./crypto/admission";
 import type { EncryptionPromptMode } from "./crypto/context";
+import { restoreForceSelection } from "./crypto/replacement";
 import { EncryptionWorkflow } from "./crypto/workflow";
 import {
 	applyUserSettingsPatch,
 	applyAuthenticationUpdate,
 	prepareSettingsPatch,
+	type SettingsSyncMode,
 	type UserSettingsPatch,
 } from "./settings-workflow";
 import { StorageBindingController } from "./sync/local/storage-binding";
@@ -30,14 +32,20 @@ import {
 	readRemoteStorageScope,
 } from "./sync/local/storage-scope";
 import {
+	confirmForceSuccessor,
 	ensureForceRoot,
+	forceSelectionChanged,
 	prepareForceEpochConnection,
 	prepareForceReplacement,
 	type ForceReplacementDependencies,
 	type PreparedForceReplacement,
 } from "./sync/workflows/force-replacement";
 import type { ForceRecovery } from "./sync/workflows/force-state";
-import { DecisionModal } from "./ui/decision-modal";
+import {
+	DecisionModal,
+	confirmHiddenSync,
+	confirmHiddenPatterns,
+} from "./ui/decision-modal";
 import { OperationBackupModal } from "./ui/operation-backup-modal";
 import { StorageBindingModal } from "./ui/storage-binding-modal";
 /**
@@ -75,7 +83,10 @@ import {
 	setLanguagePreference,
 	t,
 } from "./i18n/index";
-import { PLUGIN_DATA_FORMAT } from "./plugin-data-loader";
+import {
+	PLUGIN_DATA_FORMAT,
+	initialHiddenPatternMode,
+} from "./plugin-data-loader";
 import { PluginPersistence, type PluginData } from "./plugin-persistence";
 import {
 	PluginStartup,
@@ -84,6 +95,10 @@ import {
 } from "./plugin-startup";
 import { YandexDiskSyncSettingTab } from "./settings";
 import { LegacyIndexFormatError } from "./sync/canonical/errors";
+import {
+	isOrdinaryFileUpload,
+	UploadJournal,
+} from "./sync/local/pending-uploads";
 import { IndexManager } from "./sync/canonical/manager";
 import { SyncEngine, type SyncRunOptions } from "./sync/engine";
 import { createSyncFailure, formatOperationFailure } from "./sync/errors";
@@ -121,7 +136,7 @@ import {
 	sanitizeDiagnosticMessage,
 	shortenDiagnosticValue,
 } from "./utils/logger";
-import { generateDeviceId } from "./utils/path-utils";
+import { generateDeviceId, isExplicitHiddenPattern } from "./utils/path-utils";
 
 export default class YandexDiskSyncPlugin extends Plugin {
 	settings: YandexDiskSyncSettings = DEFAULT_SETTINGS;
@@ -157,6 +172,7 @@ export default class YandexDiskSyncPlugin extends Plugin {
 	private configuredAuthorizationScope: string | null = null;
 	private operationIssue?: { code: string; message: string };
 	private readonly persistence = new PluginPersistence({
+		vault: () => this.app.vault,
 		read: () => this.loadData(),
 		save: (data) => this.saveData(data),
 		snapshot: () => this.buildPluginData(),
@@ -168,7 +184,11 @@ export default class YandexDiskSyncPlugin extends Plugin {
 			this.settings = { ...this.settings, manualSyncRequired: false };
 			this.publishSettingsToComponents();
 		},
-		publishAuthentication: (authentication, clearEncryptionPassword) => {
+		publishAuthentication: (
+			authentication,
+			clearEncryptionPassword,
+			refresh,
+		) => {
 			if (
 				this.settings.oauthAuthorization?.grantId !==
 				authentication.oauthAuthorization?.grantId
@@ -183,7 +203,13 @@ export default class YandexDiskSyncPlugin extends Plugin {
 				this.yandexClient?.setEncryptionService(null);
 				this.indexManager?.clearIndexTransitionServices();
 			}
-			this.publishSettingsToComponents();
+			if (refresh && this.mobileRecovery) {
+				this.mobileRecovery.publishTokenRefresh(() =>
+					this.publishSettingsToComponents(),
+				);
+			} else {
+				this.publishSettingsToComponents();
+			}
 		},
 		isUnloaded: () => this.unloaded,
 		failed: (failure) => {
@@ -262,6 +288,20 @@ export default class YandexDiskSyncPlugin extends Plugin {
 		this.initializeComponents();
 		this.restoreLocalStateOnce();
 		this.registerSyncLifecycleOnce();
+		try {
+			await this.vaultAdapter.cleanupIncomingFiles(() => {
+				if (this.unloaded) {
+					throw new Error("Plugin unloaded");
+				}
+			});
+		} catch {
+			if (!this.unloaded) {
+				logger.warn("Incoming file cleanup deferred");
+			}
+		}
+		if (this.unloaded) {
+			return;
+		}
 		await this.initEncryption();
 		if (this.unloaded) {
 			return;
@@ -281,7 +321,60 @@ export default class YandexDiskSyncPlugin extends Plugin {
 
 		// Wait for layout ready to start synchronization
 		this.app.workspace.onLayoutReady(() => {
-			void this.onLayoutReady();
+			void this.onLayoutReady().then(async () => {
+				try {
+					const blocked = () =>
+						this.unloaded ||
+						this.encryptionTransition ||
+						this.forceRecovery ||
+						this.replacementSelection();
+					if (blocked()) {
+						return;
+					}
+					if (this.settings.hiddenSyncPromptPending) {
+						const enabled = await confirmHiddenSync(this.app, true);
+						if (
+							blocked() ||
+							!this.settings.hiddenSyncPromptPending
+						) {
+							return;
+						}
+						await this.applySettingsPatch({
+							syncHiddenFiles: enabled,
+							hiddenSyncPromptPending: false,
+						});
+					}
+					if (
+						this.settings.hiddenPatternMode === "pending" &&
+						!blocked()
+					) {
+						const generation = this.authorizationScopeGeneration;
+						const accepted = await confirmHiddenPatterns(this.app);
+						if (
+							!blocked() &&
+							generation === this.authorizationScopeGeneration &&
+							this.settings.hiddenPatternMode === "pending"
+						) {
+							await this.applySettingsPatch({
+								hiddenPatternMode: accepted
+									? "explicit"
+									: "legacy",
+							});
+						}
+					}
+				} catch (error) {
+					if (!this.unloaded) {
+						this.showSettingsNotice(
+							formatOperationFailure(
+								createSyncFailure(error, {
+									stage: "persisting",
+									action: "local",
+								}).summary,
+							),
+						);
+					}
+				}
+			});
 		});
 
 		logger.info("Yandex Disk Sync plugin loaded");
@@ -289,6 +382,10 @@ export default class YandexDiskSyncPlugin extends Plugin {
 
 	onunload(): void {
 		this.unloaded = true;
+		// Seal before teardown can throw. The queued snapshot runs after synchronous cleanup.
+		void this.persistence.saveOnUnload().catch(() => {
+			logger.warn("Plugin snapshot could not be saved on unload");
+		});
 		this.authorization?.dispose();
 		this.authorizationCandidate?.stopReads();
 		this.mobileRecovery?.dispose();
@@ -315,11 +412,6 @@ export default class YandexDiskSyncPlugin extends Plugin {
 			window.clearTimeout(this.epochRecoveryTimer);
 			this.epochRecoveryTimer = null;
 		}
-
-		// Unload admission is checked at execution, after earlier saves settle.
-		void this.persistence.saveOnUnload().catch(() => {
-			logger.warn("Plugin snapshot could not be saved on unload");
-		});
 
 		logger.info("Yandex Disk Sync plugin unloaded");
 		void logger.flush().catch(() => undefined);
@@ -357,6 +449,23 @@ export default class YandexDiskSyncPlugin extends Plugin {
 		);
 		this.indexManager.loadPendingPhysicalActions(
 			this.persistence.current?.pendingPhysicalActions,
+		);
+
+		for (const value of this.persistence.current?.pendingUploads ?? []) {
+			this.indexManager.uploadStore.stageUpload(value);
+		}
+		this.yandexClient.setUploadJournal(
+			new UploadJournal(
+				this.yandexClient,
+				this.indexManager,
+				() => this.persistence.persist(),
+				() => this.forceRecovery ?? this.encryptionTransition,
+				(upload) =>
+					confirmForceSuccessor(
+						this.forceReplacementDependencies(),
+						upload,
+					),
+			),
 		);
 
 		// Create sync engine
@@ -1657,6 +1766,34 @@ export default class YandexDiskSyncPlugin extends Plugin {
 		if (!invocation && !(await this.ensureFreshAuthorization())) {
 			return "blocked";
 		}
+		// Resolve service writes before startup can interpret an old manifest or reclaim a mutable lock.
+		const uploads = this.indexManager?.uploadStore?.getPendingUploads();
+		if (
+			allowRecovery &&
+			uploads?.length &&
+			(this.forceRecovery ||
+				this.encryptionTransition ||
+				!uploads.every(isOrdinaryFileUpload)) &&
+			!this.syncEngine.hasPendingWork()
+		) {
+			try {
+				await this.syncEngine.runExclusiveMaintenance(async () => {
+					invocation?.invalidate();
+				});
+			} catch (error) {
+				const failure = createSyncFailure(error, {
+					stage: "upload",
+					action: "put",
+					outcome: "write-unconfirmed",
+				}).summary;
+				this.presentOperationIssue(
+					failure.code,
+					formatOperationFailure(failure),
+				);
+				this.lastFullFailure = failure;
+				return { kind: "unavailable", failure };
+			}
+		}
 		const state = await this.getStartup().refresh(
 			prompt,
 			allowRecovery,
@@ -1806,7 +1943,20 @@ export default class YandexDiskSyncPlugin extends Plugin {
 			(this.getRecoveryNativeActivity().writes > 0 ||
 				(this.authorization?.getRefreshRetryAt() ?? 0) > Date.now())
 		) {
-			return (await this.mobileRecovery?.requestManual()) ?? null;
+			// Resume the admitted request itself. A new click would join its own promise.
+			return (
+				(await this.mobileRecovery?.requestManual(() =>
+					this.runFullSync(
+						options,
+						showProgressNotice,
+						forceFinalization,
+						undefined,
+						true,
+						refreshRetry,
+						admission,
+					),
+				)) ?? null
+			);
 		}
 		if (!invocation && this.activeFullPromise) {
 			return await this.activeFullPromise;
@@ -1936,7 +2086,6 @@ export default class YandexDiskSyncPlugin extends Plugin {
 					this.forceRecovery?.direct ? undefined : invocation.reads,
 				);
 
-				// Save updated index after sync
 				await this.persistPluginData();
 				if (result.success && recoveryGeneration !== undefined) {
 					this.persistence.completeRecovery(recoveryGeneration);
@@ -2318,6 +2467,192 @@ export default class YandexDiskSyncPlugin extends Plugin {
 		return this.forceSyncController?.isBusy() ?? false;
 	}
 
+	private reviewedUploads?: string;
+	async reviewPendingUploads(receive: boolean): Promise<void> {
+		const unavailable = () =>
+			this.isConfigurationBusy() ||
+			this.unloaded ||
+			this.persistence.failed ||
+			this.isAuthorizationPending() ||
+			this.syncEngine.isSyncPaused() ||
+			!this.settings.yandexTokenSecret.trim();
+		if (
+			unavailable() ||
+			!(await this.ensureFreshAuthorization()) ||
+			unavailable()
+		) {
+			return;
+		}
+		this.reviewedUploads = undefined;
+		const result = receive
+			? await this.syncEngine.receiveNewFilesWhilePending((count) => {
+					if (!this.unloaded) {
+						this.showSettingsNotice(
+							t("uploads.received", { count }),
+						);
+					}
+				})
+			: await this.syncEngine.checkPendingUploads();
+		if (this.unloaded) {
+			return;
+		}
+		if ("canReceiveNew" in result && result.canReceiveNew) {
+			this.reviewedUploads = this.indexManager.uploadStore
+				.getPendingUploads()
+				.map((item) => item.id)
+				.join(",");
+		}
+		const message = result.unresolved
+			? t("uploads.waiting", { count: result.unresolved })
+			: t("uploads.ready");
+		this.showSettingsNotice(
+			"downloaded" in result
+				? t("uploads.received", { count: result.downloaded }) +
+						" " +
+						message
+				: message,
+		);
+	}
+	/** Expose the outstanding work without leaking checkpoint contents to settings. */
+	getRecoveryStatus() {
+		const state = this.forceRecovery;
+		const direct = state?.direct;
+		const uploads =
+			this.indexManager?.uploadStore?.getPendingUploads() ?? [];
+		const uploadCount = uploads.length;
+		const waitingForUpload = uploadCount > 0;
+		if (state && direct) {
+			const changed = forceSelectionChanged(
+				state,
+				this.settings,
+				this.vaultAdapter.vault.configDir,
+			);
+			const direction = t(
+				state.direction === "from_local"
+					? "force.replace_remote"
+					: "force.replace_local",
+			);
+			const count =
+				direct.pendingDeletes.length +
+				direct.pendingFiles.length +
+				direct.pendingDirectories.length;
+			return {
+				uploadCount,
+				canReceiveNew: false,
+				message:
+					t("force.remaining", { direction, count: String(count) }) +
+					" " +
+					(waitingForUpload
+						? t("uploads.waiting", { count: uploadCount })
+						: t(
+								!direct.safety
+									? "force.legacy_recovery"
+									: changed
+										? "force.selection_changed"
+										: "force.recovery_pending",
+							)),
+				restoreId:
+					!waitingForUpload &&
+					changed &&
+					direct.safety &&
+					direct.configDir === this.vaultAdapter.vault.configDir
+						? state.id
+						: null,
+				id:
+					!waitingForUpload && direct.canonicalReset
+						? state.id
+						: null,
+			};
+		}
+		if (waitingForUpload) {
+			return {
+				uploadCount,
+				canReceiveNew:
+					!state &&
+					!this.encryptionTransition &&
+					this.reviewedUploads ===
+						uploads.map((item) => item.id).join(","),
+				message: t("uploads.waiting", { count: uploadCount }),
+				id: null,
+				restoreId: null,
+			};
+		}
+		return null;
+	}
+
+	/** The same opt-in and durable settings checks apply to restoring a selection. */
+	async restorePendingForceSelection(
+		id: string,
+		isCurrent: () => boolean,
+	): Promise<void> {
+		const state = this.forceRecovery;
+		if (
+			!state?.direct?.safety ||
+			state.id !== id ||
+			this.getRecoveryStatus()?.restoreId !== id
+		) {
+			return;
+		}
+		const patch = restoreForceSelection(state.direct.safety.selection);
+		if (
+			patch.hiddenPatternMode === "explicit" &&
+			this.settings.hiddenPatternMode !== "explicit" &&
+			patch.syncPatterns.some((pattern) =>
+				isExplicitHiddenPattern(pattern, this.app.vault.configDir),
+			) &&
+			!(await confirmHiddenPatterns(this.app))
+		) {
+			return;
+		}
+		if (
+			patch.syncHiddenFiles &&
+			!this.settings.syncHiddenFiles &&
+			!(await confirmHiddenSync(this.app, false))
+		) {
+			return;
+		}
+		if (
+			isCurrent() &&
+			this.forceRecovery === state &&
+			this.getRecoveryStatus()?.restoreId === id
+		) {
+			await this.applySettingsPatch(patch);
+		}
+	}
+
+	/** Explicitly retire an obsolete local checkpoint only after verifying a completed successor. */
+	async retireSupersededForce(id: string): Promise<void> {
+		const state = this.forceRecovery;
+		if (
+			!state ||
+			state.id !== id ||
+			this.isConfigurationBusy() ||
+			!(await this.ensureFreshAuthorization()) ||
+			this.isConfigurationBusy() ||
+			this.unloaded
+		) {
+			return;
+		}
+		this.configurationUpdatePending = true;
+		try {
+			await this.syncEngine.runExclusiveMaintenance(async () => {
+				const deps = this.forceReplacementDependencies();
+				await prepareForceEpochConnection(deps, state);
+				if (this.unloaded || this.forceRecovery !== state) {
+					return;
+				}
+				await deps.persist(null);
+				this.remoteStateValidated = false;
+			});
+		} finally {
+			this.configurationUpdatePending = false;
+			this.notifyManualActivity();
+		}
+		if (!this.forceRecovery && !this.unloaded) {
+			await this.runFullSync({ trigger: "manual" }, false);
+		}
+	}
+
 	isForceSyncUnavailable(): boolean {
 		return Boolean(
 			!this.settings.yandexTokenSecret.trim() ||
@@ -2501,37 +2836,41 @@ export default class YandexDiskSyncPlugin extends Plugin {
 			}
 			this.encryptionTransition = data?.encryptionTransition ?? null;
 			this.forceRecovery = data?.forceRecovery ?? null;
-
-			// Automatically determine path with vault name
-			const vaultName = this.app.vault.getName();
-			const saved = data?.settings;
-
-			// Apply automatic path determination if:
-			// - settings were not saved before, or
-			// - path is not set, or
-			// - path equals the default value
-			if (
-				loaded.source !== "stable-1x" &&
-				(!saved ||
-					!this.settings.remotePath ||
-					this.settings.remotePath === DEFAULT_SETTINGS.remotePath)
-			) {
-				this.settings.remotePath = `${DEFAULT_SETTINGS.remotePath}/${vaultName}`;
+			if (data && data.settings.hiddenPatternMode === undefined) {
+				this.settings.hiddenPatternMode = initialHiddenPatternMode(
+					this.settings,
+					this.app.vault.configDir,
+					Boolean(
+						data.forceRecovery ||
+						data.encryptionTransition ||
+						data.localState?.replacementReceive,
+					),
+				);
 			}
+
+			if (loaded.source !== "stable-1x" && !data?.settings.remotePath) {
+				this.settings.remotePath = `${DEFAULT_SETTINGS.remotePath}/${this.app.vault.getName()}`;
+			}
+			const unfinished = Boolean(
+				data &&
+				(data.pendingMutations.length ||
+					data.pendingPhysicalActions.length ||
+					data.pendingUploads?.length ||
+					data.pendingWatcherEvents.length ||
+					data.encryptionTransition ||
+					data.forceRecovery ||
+					data.localState?.replacementReceive ||
+					data.localState?.uploadRetirements?.entries.length),
+			);
 			this.settings.deviceId = this.getInstallationDeviceId(
 				data?.localState?.deviceId,
+				unfinished,
 			);
 			if (
 				data?.localState &&
 				data.localState.deviceId !== this.settings.deviceId
 			) {
-				if (
-					data.pendingMutations.length ||
-					data.pendingPhysicalActions.length ||
-					data.pendingWatcherEvents.length ||
-					data.encryptionTransition ||
-					data.forceRecovery
-				) {
+				if (unfinished) {
 					throw new StorageScopeError(
 						"Unfinished state belongs to another installation",
 					);
@@ -2541,6 +2880,7 @@ export default class YandexDiskSyncPlugin extends Plugin {
 					deviceId: this.settings.deviceId,
 					nextMutationSeq: 1,
 				};
+				delete data.localState.uploadRetirements;
 			}
 		});
 		try {
@@ -2558,17 +2898,23 @@ export default class YandexDiskSyncPlugin extends Plugin {
 	 * Desktop vaults use their absolute adapter path as a local-only namespace;
 	 * mobile adapters fall back to the vault name inside the app profile.
 	 */
-	private getInstallationDeviceId(persistedDeviceId?: string): string {
+	private getInstallationDeviceId(
+		persistedDeviceId: string | undefined,
+		unfinished: boolean,
+	): string {
 		const key = `yandex-disk-sync:device-id:${this.getVaultStorageScope()}`;
 		try {
-			const existing = window.localStorage?.getItem(key);
-			if (existing && persistedDeviceId) {
-				return existing;
+			if (persistedDeviceId && window.localStorage) {
+				// A copied idle profile can start a new sequence. Pending work must keep its author.
+				return (
+					window.localStorage.getItem(key) ||
+					(unfinished ? persistedDeviceId : generateDeviceId())
+				);
 			}
-			return persistedDeviceId ?? generateDeviceId();
 		} catch {
-			return persistedDeviceId ?? generateDeviceId();
+			// A restricted storage API does not prove a change of installation.
 		}
+		return persistedDeviceId ?? generateDeviceId();
 	}
 
 	private getVaultStorageScope(): string {
@@ -2592,8 +2938,19 @@ export default class YandexDiskSyncPlugin extends Plugin {
 		return this.unloaded;
 	}
 
+	/** Preserve the receipt during both the initial save and final publication. */
+	private replacementSelection() {
+		return (
+			this.indexManager?.getLocalIndex?.().replacementReceive ??
+			this.persistence.current?.localState?.replacementReceive
+		)?.scope;
+	}
+
 	/** Save user drafts through the same persistence owner as internal transitions. */
-	async applySettingsPatch(patch: UserSettingsPatch): Promise<void> {
+	async applySettingsPatch(
+		patch: UserSettingsPatch,
+		mode: SettingsSyncMode = "automatic",
+	): Promise<void> {
 		if (
 			this.isAuthorizationPending() &&
 			Object.keys(patch).some(
@@ -2610,14 +2967,23 @@ export default class YandexDiskSyncPlugin extends Plugin {
 		}
 		await applyUserSettingsPatch(
 			{
+				configDir: this.app.vault.configDir,
 				getSettings: () => this.settings,
 				persistenceFailed: () => this.persistence.failed,
 				persistenceRecoveryGeneration: () =>
 					this.persistence.recoveryGeneration,
 				isConfigurationBusy: () => this.isConfigurationBusy(),
 				hasTransition: () => this.encryptionTransition !== null,
-				hasDurableConfigurationWork: () =>
-					this.hasDurableConfigurationWork(),
+				getForceRecoveryId: () => this.forceRecovery?.id,
+				getReplacementSelection: () => this.replacementSelection(),
+				hasDurableConfigurationWork: (
+					allowPendingForce,
+					allowWatcherUploads,
+				) =>
+					this.hasDurableConfigurationWork(
+						allowPendingForce,
+						allowWatcherUploads,
+					),
 				isUnloaded: () => this.isPluginUnloaded(),
 				isLayoutReady: () => this.app.workspace.layoutReady,
 				setUpdating: (updating) => {
@@ -2651,14 +3017,31 @@ export default class YandexDiskSyncPlugin extends Plugin {
 				engine: this.syncEngine,
 			},
 			patch,
+			mode,
 		);
 	}
 
-	private hasDurableConfigurationWork(): boolean {
+	private hasDurableConfigurationWork(
+		allowPendingForce = false,
+		allowWatcherUploads = false,
+	): boolean {
 		return Boolean(
 			this.indexManager?.getPendingMutations().length ||
 			this.indexManager?.getPendingPhysicalActions().length ||
-			this.fileWatcher?.getDeferredEvents().length,
+			this.indexManager?.uploadStore
+				?.getPendingUploads()
+				.some(
+					(upload) =>
+						!allowPendingForce ||
+						!this.forceRecovery?.direct ||
+						upload.operationId !== this.forceRecovery.id,
+				) ||
+			this.fileWatcher
+				?.getDeferredEvents()
+				.some(
+					(event) =>
+						!allowWatcherUploads || event.action !== "upload",
+				),
 		);
 	}
 
@@ -2804,7 +3187,8 @@ export default class YandexDiskSyncPlugin extends Plugin {
 		const authorizationScope = JSON.stringify([
 			this.settings.syncPatterns,
 			this.settings.excludePatterns,
-			this.settings.syncDotObsidian,
+			this.settings.syncHiddenFiles,
+			this.settings.hiddenPatternMode,
 		]);
 		if (
 			this.configuredAuthorizationScope !== null &&
@@ -3328,7 +3712,11 @@ export default class YandexDiskSyncPlugin extends Plugin {
 	 * Save local index to plugin data
 	 */
 	private buildPluginData(): PluginData {
+		const pendingUploads =
+			this.indexManager?.uploadStore?.getPendingUploads() ??
+			this.persistence.current?.pendingUploads;
 		const data: PluginData = {
+			...(pendingUploads?.length ? { pendingUploads } : {}),
 			format: PLUGIN_DATA_FORMAT,
 			settings: this.settings,
 			localState:

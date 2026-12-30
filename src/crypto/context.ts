@@ -48,6 +48,7 @@ export type EncryptionIndex = Pick<
 	| "setIndexTransitionServices"
 	| "setMaintenance"
 	| "uploadEncryptionManifest"
+	| "uploadStore"
 >;
 export type EncryptionEngine = Pick<
 	SyncEngine,

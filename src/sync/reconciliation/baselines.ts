@@ -1,5 +1,4 @@
 import type { FileMetadata, PendingMutation, SyncOperation } from "../../types";
-import { computeSha256 } from "../../utils/hash-utils";
 import { joinPath, PathAncestryIndex } from "../../utils/path-utils";
 import {
 	getPhysicalResourceFingerprint,
@@ -15,6 +14,7 @@ import {
 	getRemotePhysicalDrift,
 } from "../local/baseline-rules";
 import type { Dependencies as ReconciliationDependencies } from "./context";
+import { isUnobservedExactDeletion } from "./conflicts";
 export type Dependencies = Pick<
 	ReconciliationDependencies,
 	| "fileOperations"
@@ -34,11 +34,36 @@ export async function verifyRemoteContentCandidates(
 	const hashVerifiedPaths = new Set<string>();
 	const index = deps.indexManager.getRemoteIndex();
 	let guard: SyncGuardResult | undefined;
+	const history = deps.indexManager.getLocalIndex();
+	const unverified = history.unverifiedHiddenPaths ?? {};
+	const disputed = new Set(
+		index.uploadIntents
+			?.filter(
+				(item) =>
+					item.revision <
+					(index.files[item.path]?.changedRevision ?? 0),
+			)
+			.map((item) => item.path),
+	);
 	for (const [path, remote] of remoteFiles) {
 		const local = localFiles.get(path);
 		const canonical = index.files[path];
-		if (canonical?.deleted) {
-			// A fresh ciphertext may still contain the deleted plaintext, even without a local copy.
+		const unobservedDeletion = isUnobservedExactDeletion(
+			canonical,
+			history.files[path],
+			local,
+			Object.prototype.hasOwnProperty.call(unverified, path),
+		);
+		if (unobservedDeletion) {
+			// An old exact deletion authorizes only the bytes that were deleted.
+			if (
+				canonical?.remoteFingerprint &&
+				canonical.remoteFingerprint === remote.remoteFingerprint
+			) {
+				continue;
+			}
+		} else if (canonical?.deleted) {
+			// A fresh ciphertext may still contain the deleted plaintext.
 			if (
 				!getPublishedFolderDeletion(
 					path,
@@ -50,8 +75,9 @@ export async function verifyRemoteContentCandidates(
 				continue;
 			}
 		} else if (
-			!local ||
-			(local.sha256 === remote.sha256 &&
+			(!local && !disputed.has(path)) ||
+			(local &&
+				local.sha256 === remote.sha256 &&
 				canonical?.sha256 === local.sha256 &&
 				canonical.remoteFingerprint === remote.remoteFingerprint &&
 				canonical.remoteMtime === remote.remoteMtime)
@@ -80,7 +106,10 @@ export async function verifyRemoteContentCandidates(
 				"Remote content cannot be verified for reconciliation",
 			);
 		}
-		const sha256 = await computeSha256(snapshot.content);
+		const sha256 = snapshot.sha256;
+		if (unobservedDeletion && sha256 !== canonical?.sha256) {
+			throw new Error("Remote content changed after the exact deletion");
+		}
 		const published = isPublishedRemoteVersion(remote, canonical);
 		if (
 			published

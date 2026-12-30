@@ -135,7 +135,16 @@ test("plaintext stable 1.0/1.1 data becomes an unobserved baseline with empty qu
 	};
 	assert.deepEqual(migrated, {
 		format: PLUGIN_DATA_FORMAT,
-		settings: { ...source.settings, encryptionProfileId: null },
+		settings: {
+			...Object.fromEntries(
+				Object.entries(source.settings).filter(
+					([key]) => key !== "syncDotObsidian",
+				),
+			),
+			syncHiddenFiles: false,
+			hiddenSyncPromptPending: source.settings.syncDotObsidian,
+			encryptionProfileId: null,
+		},
 		localState: {
 			...createEmptyLocalState(source.settings.deviceId),
 			lastSyncTime: source.localIndex.lastSyncTime,
@@ -166,15 +175,20 @@ test("plaintext stable 1.0/1.1 data becomes an unobserved baseline with empty qu
 	});
 });
 
-test("stable 1.1 empty golden fixture preserves zero interval and config sync", () => {
+test("stable 1.1 keeps zero interval and requires consent before expanding config sync", () => {
 	const loaded = loadPluginDataWithSource(stableEmptyFixture);
 	const current = loaded.data as unknown as {
-		settings: { syncInterval: number; syncDotObsidian: boolean };
+		settings: {
+			syncInterval: number;
+			syncHiddenFiles: boolean;
+			hiddenSyncPromptPending: boolean;
+		};
 		localState: { lastSyncTime: number };
 	};
 	assert.equal(loaded.source, "stable-1x");
 	assert.equal(current.settings.syncInterval, 0);
-	assert.equal(current.settings.syncDotObsidian, true);
+	assert.equal(current.settings.syncHiddenFiles, false);
+	assert.equal(current.settings.hiddenSyncPromptPending, true);
 	assert.equal(current.localState.lastSyncTime, 0);
 });
 
@@ -199,9 +213,37 @@ test("current semantic format preserves causal data with explicit profiles", () 
 	assert.equal(retiredStats.uploaded, 1);
 	assert.deepEqual(migrated, {
 		...activeSource,
+		settings: {
+			...source.settings,
+			syncHiddenFiles: false,
+			hiddenSyncPromptPending: false,
+		},
 		localState: { ...source.localState, remoteScope: null },
 	});
 	assert.equal("remoteScope" in source.localState, false);
+	const previous = {
+		...activeSource,
+		settings: { ...source.settings, syncHiddenFiles: false },
+		localState: {
+			...source.localState,
+			remoteScope: null,
+			unverifiedHiddenPaths: [".prefs"],
+		},
+	};
+	assert.deepEqual(
+		loadPluginData(previous)?.localState.unverifiedHiddenPaths,
+		{
+			".prefs": null,
+		},
+	);
+	assert.deepEqual(previous.localState.unverifiedHiddenPaths, [".prefs"]);
+	rejectData({
+		...previous,
+		localState: {
+			...previous.localState,
+			unverifiedHiddenPaths: { ".prefs": "invalid" },
+		},
+	});
 });
 
 test("unsupported local formats fail closed instead of migrating", () => {
@@ -350,5 +392,93 @@ test("persisted transitions reject missing authority invalid mappings and incomp
 	];
 	for (const [label, value] of cases) {
 		rejectData(value, label);
+	}
+});
+
+test("pending uploads reject malformed, foreign and duplicate records", () => {
+	const value = {
+		id: crypto.randomUUID(),
+		deviceId: "a",
+		operationId: "a:1",
+		epoch: "generation",
+		remotePath: "vault",
+		rootResourceId: "root",
+		kind: "file",
+		path: "vault/note.md",
+		rawSha256: "a".repeat(64),
+		mutation: {
+			path: "note.md",
+			sha256: "a".repeat(64),
+			baselineSha256: null,
+			size: 12,
+		},
+	};
+	const snapshot = (pendingUploads: unknown) =>
+		currentData({
+			settings: { ...currentEncryptedSettings(), deviceId: "a" },
+			pendingUploads,
+		});
+	assert.deepEqual(loadPluginData(snapshot([value]))?.pendingUploads, [
+		value,
+	]);
+	const accepted = { ...value, accepted: true };
+	const { id, deviceId, epoch, remotePath, rootResourceId } = value;
+	const attempt = {
+		id,
+		deviceId,
+		seq: 1,
+		path: "note.md",
+		sha256: value.mutation.sha256,
+		revision: 1,
+	};
+	const group = { remotePath, rootResourceId, epoch, entries: [attempt] };
+	const restored = (uploadRetirements: unknown) =>
+		currentData({
+			settings: { ...currentEncryptedSettings(), deviceId },
+			localState: {
+				...createEmptyLocalState(deviceId),
+				remoteScope: { remotePath, rootResourceId },
+				observedEpoch: epoch,
+				uploadRetirements,
+			},
+		});
+	assert.deepEqual(
+		loadPluginData(restored(group))?.localState.uploadRetirements,
+		group,
+	);
+	const completed = { ...group, entries: [{ ...attempt, written: true }] };
+	assert.deepEqual(
+		loadPluginData(restored(completed))?.localState.uploadRetirements,
+		completed,
+	);
+	rejectData({ ...restored(group), pendingUploads: [value] });
+	for (const invalid of [
+		{ ...group, epoch: "other" },
+		{ ...group, rootResourceId: "other" },
+		{ ...group, entries: [attempt, attempt] },
+		{ ...group, entries: [{ ...attempt, deviceId: "other" }] },
+		{ ...group, entries: [{ ...attempt, sha256: null }] },
+		{ ...group, entries: [{ ...attempt, written: false }] },
+		{ ...group, entries: [{ ...attempt, written: true, extra: true }] },
+	]) {
+		rejectData(restored(invalid));
+	}
+	assert.deepEqual(loadPluginData(snapshot([accepted]))?.pendingUploads, [
+		accepted,
+	]);
+	for (const invalid of [
+		null,
+		[{ ...value, accepted: false }],
+		[value, value],
+		[value, { ...value, id: crypto.randomUUID() }],
+		[{ ...value, path: "vault/../other" }],
+		[{ ...value, rawSha256: "invalid" }],
+		[{ ...value, providerOperationId: "../invalid" }],
+		[{ ...value, providerOperationId: "id", mutation: null }],
+		[{ ...value, deviceId: "b" }],
+		[{ ...value, extra: true }],
+		[{ ...value, mutation: { ...value.mutation, size: -1 } }],
+	]) {
+		rejectData(snapshot(invalid));
 	}
 });

@@ -296,6 +296,7 @@ function admission(current: Device, codec: EncryptionCodec | null) {
 			assert.equal(await startup.refresh(false), "blocked");
 			await applyUserSettingsPatch(
 				{
+					configDir: current.adapter.vault.configDir,
 					getSettings: () => current.settings,
 					persistenceFailed: () => false,
 					isConfigurationBusy: () => false,

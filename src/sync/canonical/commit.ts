@@ -1,3 +1,4 @@
+import { isUploadPending } from "../../errors";
 import { sameIndexValue } from "./transaction-rules";
 import type { SyncIndex } from "../../types";
 import type { YandexDiskClient } from "../../api/yandex-client";
@@ -286,6 +287,9 @@ async function saveRemoteIndexLocked(
 					);
 				}
 			} catch (error) {
+				if (isUploadPending(error)) {
+					throw error;
+				}
 				uploadError = error;
 			}
 			stage = "written";
@@ -401,7 +405,7 @@ async function saveRemoteIndexLocked(
 		});
 		return canonicalProof;
 	} catch (e) {
-		if (stage === "committed") {
+		if (stage === "committed" || isUploadPending(e)) {
 			throw e;
 		}
 		enterStage("recover-commit");

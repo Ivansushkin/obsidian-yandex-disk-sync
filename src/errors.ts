@@ -19,6 +19,32 @@ export function isConcurrentSyncChange(error: unknown): boolean {
 	);
 }
 
+/** Stop this pass while a dispatched PUT has no verified result. */
+export class UploadPendingError extends Error {
+	readonly code = "upload-pending";
+	constructor() {
+		super(
+			"Upload completion is unknown. Check again before sending another version.",
+		);
+		this.name = "UploadPendingError";
+		withFailureContext(this, {
+			stage: "upload",
+			action: "put",
+			outcome: "write-unconfirmed",
+			requestState: "completed",
+		});
+	}
+}
+
+export function isUploadPending(error: unknown): boolean {
+	return (
+		findErrorCause(
+			error,
+			(cause) => cause instanceof UploadPendingError,
+		) !== null
+	);
+}
+
 export type FailureCategory =
 	"unavailable" | "access" | "safety" | "local" | "unknown";
 export type OperationKind =
@@ -221,6 +247,9 @@ export class OperationFailure extends Error {
 		context: FailureContext,
 		domain?: { category: FailureCategory; code: string },
 	) {
+		if (isUploadPending(cause)) {
+			domain = { category: "safety", code: "upload-pending" };
+		}
 		const contextualCause = findErrorCause(cause, (candidate) =>
 			failureContexts.has(candidate),
 		);

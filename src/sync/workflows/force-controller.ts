@@ -295,6 +295,7 @@ export class ForceSyncController {
 						);
 					}
 					assertArchiveActive();
+					plan.archiveHashes = backup.archiveHashes;
 					plan.recovery.backupProof = {
 						name: backup.backupName,
 						sha256: backup.sha256,

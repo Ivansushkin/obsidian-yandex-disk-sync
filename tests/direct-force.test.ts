@@ -5,18 +5,28 @@ import {
 	applyForceReplacement,
 	confirmForceReplacementPlan,
 	prepareForceReplacement,
+	prepareForceEpochConnection,
 	resumeForceReplacement,
 } from "../src/sync/workflows/force-replacement";
 import type { ForceRecovery } from "../src/sync/workflows/force-state";
 import { deferred } from "./helpers/deferred";
 import {
+	UploadRefused,
 	bytes,
 	codecFor,
 	managedDevices,
 	MemoryDisk,
+	runConfirmedForce,
 	seedForceEncryption,
 } from "./helpers/sync-flow";
 
+test("Force refuses to trash the parent of an inactive protected installation", async (t) => {
+	const a = managedDevices(t)(new MemoryDisk(), "protected", null);
+	const path = ".other/plugins/yandex-disk-sync/data.json";
+	a.vault.put(path, bytes("local"));
+	await assert.rejects(a.adapter.deleteForcePath(".other"));
+	a.assertLocal(path, "local");
+});
 test("Force rejects missing, unconfirmed and opposite-direction plans before storage access", async (context) => {
 	const disk = new MemoryDisk();
 	const owner = managedDevices(context)(disk, "force-entry", null);
@@ -217,6 +227,83 @@ test("ordinary full leaves a prepared Force untouched until a new scoped confirm
 	assert.equal(disk.files.has("vault/obsolete.md"), false);
 });
 
+test("ordinary full stops before replaying foreign Force work", async (t) => {
+	const make = managedDevices(t);
+	const disk = new MemoryDisk();
+	const a = make(disk, "former", null),
+		b = make(disk, "successor", null);
+	a.vault.put(".x/a.md", bytes("A"));
+	b.vault.put(".x/a.md", bytes("B"));
+	a.settings.syncHiddenFiles = b.settings.syncHiddenFiles = true;
+	let saved: ForceRecovery | null = null;
+	const ports = {
+		persist: async (value: ForceRecovery | null) => {
+			saved = structuredClone(value);
+		},
+		getRecovery: () => saved,
+		password: async () => null,
+	};
+	const first = await prepareForceReplacement(
+		{ ...a, ...ports },
+		"from_local",
+	);
+	assert.ok(first);
+	disk.beforeRequest = async (method, _, path) => {
+		if (method === "PUT" && path === "vault/.x/a.md") {
+			throw new UploadRefused("offline");
+		}
+	};
+	const partial = await applyForceReplacement(
+		{ ...a, ...ports },
+		first,
+		"without-backup",
+	);
+	assert.equal(partial.completed, false);
+	const restarted = make(disk, "former", null, a.vault, await a.saved());
+	restarted.settings.syncHiddenFiles = true;
+	restarted.engine.setForceReplacementPorts(ports);
+	disk.beforeRequest = undefined;
+	const successor = {
+		...b,
+		persist: async () => {},
+		password: async () => null,
+	};
+	const plan = await prepareForceReplacement(successor, "from_local");
+	assert.ok(plan);
+	assert.ok(
+		(await applyForceReplacement(successor, plan, "without-backup"))
+			.completed,
+	);
+	const before = structuredClone(disk.files);
+	const local = structuredClone(a.vault.files);
+	const writes: string[] = [];
+	disk.beforeRequest = async (method) => {
+		if (method !== "GET") {
+			writes.push(method);
+		}
+	};
+	const result = await restarted.engine.fullSync();
+	assert.equal(result.success, false);
+	assert.deepEqual(writes, []);
+	assert.deepEqual(disk.files, before);
+	assert.deepEqual(a.vault.files, local);
+	const suspended = ports.getRecovery();
+	assert.ok(suspended);
+	assert.equal(suspended.id, first.recovery.id);
+	const connection = await prepareForceEpochConnection(
+		{ ...restarted, ...ports },
+		suspended,
+	);
+	assert.equal(connection.epoch, plan.recovery.epoch);
+	assert.deepEqual(writes, []);
+	assert.deepEqual(disk.files, before);
+	disk.files.set("vault/.obsidian-sync-index.lock.foreign", bytes("busy"));
+	await assert.rejects(
+		prepareForceEpochConnection({ ...restarted, ...ports }, suspended),
+	);
+	assert.deepEqual(writes, []);
+});
+
 test("ordinary full resumes a partial direct Force after JSON restart without deleting its completed files again", async (context) => {
 	const make = managedDevices(context);
 	const disk = new MemoryDisk();
@@ -224,7 +311,13 @@ test("ordinary full resumes a partial direct Force after JSON restart without de
 	owner.vault.configDir = "custom-config";
 	owner.vault.put("a.md", bytes("first"));
 	owner.vault.put("b.md", bytes("second"));
-	owner.settings.syncPatterns = ["*.md"];
+	owner.settings.syncPatterns = ["*.md", ".profile"];
+	owner.vault.put(".profile/config.json", bytes("hidden"));
+	owner.vault.put(".other/config.json", bytes("unselected"));
+	owner.settings.excludePatterns = [".profile/cache"];
+	disk.folders.add("vault/.profile");
+	disk.folders.add("vault/.profile/cache");
+	disk.files.set("vault/.profile/cache/a", bytes("retain"));
 	disk.files.set("vault/excluded.bin", bytes("keep excluded"));
 	disk.files.set("vault/obsolete.md", bytes("old"));
 	let saved: ForceRecovery | null = null;
@@ -250,7 +343,7 @@ test("ordinary full resumes a partial direct Force after JSON restart without de
 			endpoint === "/upload" &&
 			path === "vault/a.md"
 		) {
-			throw new Error("synthetic transfer failure");
+			throw new UploadRefused("synthetic transfer failure");
 		}
 	};
 	await applyForceReplacement(deps, plan, "without-backup");
@@ -263,7 +356,9 @@ test("ordinary full resumes a partial direct Force after JSON restart without de
 		owner.vault,
 		await owner.saved(),
 	);
-	restarted.settings.syncPatterns = ["*.bin"];
+	restarted.settings.syncPatterns = [...owner.settings.syncPatterns];
+	restarted.settings.excludePatterns = [...owner.settings.excludePatterns];
+	restarted.settings.hiddenPatternMode = "legacy";
 	restarted.engine.setForceReplacementPorts(ports);
 	disk.beforeRequest = async (method, _endpoint, path) => {
 		assert.ok(
@@ -274,15 +369,42 @@ test("ordinary full resumes a partial direct Force after JSON restart without de
 			"Continuation repeated the full purge",
 		);
 	};
+	const beforeChange = structuredClone(disk.files);
+	const unknown = structuredClone(ports.getRecovery()!);
+	Object.assign(unknown.direct!.safety!.selection, {
+		hiddenPatternMode: "future",
+	});
+	await assert.rejects(
+		resumeForceReplacement({ ...restarted, ...ports }, unknown),
+		/Invalid Force safety checkpoint/,
+	);
+	const paused = await restarted.engine.fullSync();
+	assert.equal(paused.success, false);
+	assert.ok(saved);
+	assert.deepEqual(disk.files, beforeChange);
+	restarted.settings.hiddenPatternMode = "explicit";
+	restarted.settings.syncPatterns = ["*.bin"];
+	assert.equal((await restarted.engine.fullSync()).success, false);
+	assert.deepEqual(disk.files, beforeChange);
+	restarted.settings.syncPatterns = [...owner.settings.syncPatterns];
 	await restarted.full();
 	assert.equal(saved, null);
+	assert.deepEqual(
+		disk.files.get("vault/.profile/config.json"),
+		bytes("hidden"),
+	);
+	assert.deepEqual(disk.files.get("vault/.profile/cache/a"), bytes("retain"));
+	assert.equal(disk.files.has("vault/.other/config.json"), false);
 	restarted.assertLocal("a.md", "first");
 	restarted.assertLocal("b.md", "second");
+	restarted.settings.syncPatterns = ["*.bin"];
+	await restarted.full();
 	assert.deepEqual(
 		disk.files.get("vault/excluded.bin"),
 		bytes("keep excluded"),
 	);
 	assert.deepEqual(Object.keys((await restarted.canonical()).files).sort(), [
+		".profile/config.json",
 		"a.md",
 		"b.md",
 		"excluded.bin",
@@ -498,11 +620,12 @@ test("direct encrypted Force includes hidden files and empty directories and pre
 	const owner = managedDevices(context)(disk, "hidden-encrypted", null);
 	owner.vault.configDir = "custom-config";
 	owner.settings.enableEncryption = true;
-	owner.settings.syncDotObsidian = true;
+	owner.settings.syncHiddenFiles = true;
 	owner.settings.excludePatterns = [".agents/**"];
 	owner.settings.encryptionPassword = "synthetic-direct-password";
 	owner.vault.put("custom-config/appearance.json", bytes("selected config"));
 	owner.vault.put(".hidden/zero.bin", bytes(""));
+	owner.vault.put(".selected/data.bin", bytes("chosen"));
 	owner.vault.folder("empty/nested");
 	const deps = {
 		client: owner.client,
@@ -538,7 +661,8 @@ test("direct encrypted Force includes hidden files and empty directories and pre
 	disk.files.set("vault/.agents/local.json", bytes("excluded remote"));
 	owner.vault.put(".agents/local.json", bytes("excluded local"));
 	// Config was selected for upload, then excluded on this receiving device.
-	owner.settings.syncDotObsidian = false;
+	owner.settings.syncHiddenFiles = false;
+	owner.settings.syncPatterns = ["**", ".selected"];
 	disk.folders.add(`vault/${owner.vault.configDir}`);
 	disk.files.set(
 		`vault/${owner.vault.configDir}/raw.json`,
@@ -546,6 +670,7 @@ test("direct encrypted Force includes hidden files and empty directories and pre
 	);
 	owner.vault.remove(owner.vault.configDir);
 	owner.vault.remove(".hidden");
+	owner.vault.remove(".selected");
 	owner.vault.remove("empty");
 	owner.vault.put("discard.bin", bytes("old local"));
 	const download = await prepareForceReplacement(deps, "from_remote");
@@ -572,12 +697,13 @@ test("direct encrypted Force includes hidden files and empty directories and pre
 		owner.vault.files.get(".agents/local.json"),
 		bytes("excluded local"),
 	);
-	assert.deepEqual(owner.vault.files.get(".hidden/zero.bin"), bytes(""));
+	assert.equal(owner.vault.files.has(".hidden/zero.bin"), false);
+	owner.assertLocal(".selected/data.bin", "chosen");
 	assert.equal(owner.vault.entries.has("empty/nested"), true);
 	assert.equal(owner.vault.files.has("discard.bin"), false);
 	assert.equal(disk.folders.has(formerNested), true);
 	assert.deepEqual(Object.keys((await owner.canonical()).files), [
-		".hidden/zero.bin",
+		".selected/data.bin",
 	]);
 	assert.deepEqual(owner.index.getPendingPhysicalActions(), []);
 	assert.deepEqual(disk.files.get("vault/.obsidian-encrypt.json"), manifest);
@@ -593,9 +719,93 @@ test("direct encrypted Force includes hidden files and empty directories and pre
 	assert.deepEqual(owner.vault.files, before);
 });
 
+test("Force protects changed and new descendants after archive or initial publication without watcher events", async (t) => {
+	const make = managedDevices(t);
+	for (const direction of ["from_local", "from_remote"] as const) {
+		for (const archive of [false, true]) {
+			const disk = new MemoryDisk();
+			const owner = make(disk, "owner", null);
+			owner.settings.syncHiddenFiles = true;
+			const remote = direction === "from_local";
+			const write = (path: string, value: string) => {
+				if (remote) {
+					disk.folders.add("vault/tree");
+					disk.files.set("vault/" + path, bytes(value));
+				} else {
+					owner.vault.put(path, bytes(value), false);
+				}
+			};
+			write("tree/live.md", "old");
+			write("tree/obsolete.md", "old");
+			disk.afterRequest = async (method, endpoint, path) => {
+				if (
+					method === "PUT" &&
+					endpoint === "/upload" &&
+					(archive
+						? path.startsWith("vault/.backup/")
+						: path === "vault/.obsidian-sync-index.json")
+				) {
+					disk.afterRequest = undefined;
+					write("tree/live.md", "changed");
+					write("tree/new.md", "new");
+				}
+			};
+			const result = await runConfirmedForce(owner, direction, archive);
+			const read = (path: string) =>
+				remote
+					? disk.files.get("vault/tree/" + path)
+					: owner.vault.files.get("tree/" + path);
+			assert.deepEqual(read("live.md"), bytes("changed"));
+			assert.deepEqual(read("new.md"), bytes("new"));
+			if (archive) {
+				assert.equal(result.success, false);
+				assert.equal(
+					disk.files.has("vault/.obsidian-sync-index.json"),
+					false,
+				);
+				assert.deepEqual(read("obsolete.md"), bytes("old"));
+			} else {
+				assert.equal(read("obsolete.md"), undefined);
+				assert.equal(result.success, !remote);
+			}
+		}
+	}
+});
+
+test("Force from local excludes a refused overwrite in its own root", async (t) => {
+	const disk = new MemoryDisk();
+	const owner = managedDevices(t)(disk, "owner", null);
+	owner.index.getLocalIndex().remoteScope = {
+		remotePath: "vault",
+		rootResourceId: disk.identity + ":vault",
+	};
+	owner.vault.put("file.md", bytes("base"));
+	await owner.full();
+	disk.beforeRequest = async (method, endpoint, path) => {
+		if (
+			method === "PUT" &&
+			endpoint === "/upload" &&
+			path === "vault/file.md"
+		) {
+			throw new UploadRefused("rejected");
+		}
+	};
+	owner.vault.put("file.md", bytes("refused"));
+	assert.equal((await owner.engine.fullSync()).success, false);
+	disk.beforeRequest = undefined;
+	assert.equal((await owner.canonical()).uploadIntents?.length, 1);
+	owner.vault.put("file.md", bytes("replacement"));
+	assert.equal((await runConfirmedForce(owner, "from_local")).success, true);
+	assert.equal((await owner.canonical()).uploadIntents, undefined);
+	disk.files.set("vault/file.md", bytes("refused"));
+	assert.equal((await owner.full()).conflicts, 0);
+	owner.assertLocal("file.md", "refused");
+});
+
 test("Force defers subtree copies and restores a previously completed copy after retrying its purge", async (context) => {
 	const disk = new MemoryDisk();
 	const owner = managedDevices(context)(disk, "subtree-retry", null);
+	owner.settings.syncHiddenFiles = true;
 	owner.vault.configDir = "custom-config";
 	owner.vault.put("tree/new.md", bytes("selected"));
 	owner.vault.put("sibling.md", bytes("selected"));
@@ -631,6 +841,7 @@ test("Force defers subtree copies and restores a previously completed copy after
 	assert.ok(checkpoint?.direct);
 	assert.deepEqual(checkpoint.direct.pendingFiles, ["tree/new.md"]);
 	assert.deepEqual(checkpoint.direct.pendingDirectories, ["tree"]);
+	disk.files.set("vault/tree/late.md", bytes("offline"));
 	// Earlier writers acknowledged the copy while its recursive delete was still pending.
 	disk.files.set("vault/tree/new.md", bytes("selected"));
 	checkpoint.files["tree/new.md"] = {
@@ -646,12 +857,14 @@ test("Force defers subtree copies and restores a previously completed copy after
 	await owner.full();
 	assert.equal(saved, null);
 	assert.equal(disk.files.has("vault/tree/obsolete.md"), false);
+	assert.deepEqual(disk.files.get("vault/tree/late.md"), bytes("offline"));
 	assert.deepEqual(disk.files.get("vault/tree/new.md"), bytes("selected"));
 });
 
 test("remote Force copies independent paths while a local subtree purge remains pending", async (context) => {
 	const disk = new MemoryDisk();
 	const owner = managedDevices(context)(disk, "local-purge", null);
+	owner.settings.syncHiddenFiles = true;
 	disk.folders.add("vault/Tree");
 	disk.folders.add("vault/Tree/empty");
 	disk.files.set("vault/Tree/note.md", bytes("selected"));
@@ -708,10 +921,89 @@ test("remote Force copies independent paths while a local subtree purge remains 
 	assert.equal(owner.vault.entries.has("Tree/empty"), true);
 });
 
+test("both Force directions only remove root lock files with a suffix across restart", async (context) => {
+	const make = managedDevices(context);
+	for (const direction of ["from_local", "from_remote"] as const) {
+		const disk = new MemoryDisk();
+		const owner = make(disk, direction, null);
+		owner.settings.syncHiddenFiles = true;
+		owner.settings.excludePatterns = [];
+		const prefix = ".obsidian-sync-index.lock.";
+		const lock = prefix + "stale";
+		const folder = prefix + "folder";
+		const nested = folder + "/note.md";
+		disk.folders.add("vault/" + folder);
+		for (const path of [prefix, nested, lock]) {
+			disk.files.set("vault/" + path, bytes(path));
+		}
+		let saved = "null";
+		const deps = {
+			...owner,
+			persist: async (state: ForceRecovery | null) => {
+				saved = JSON.stringify(state);
+			},
+			password: async () => null,
+		};
+		const plan = await prepareForceReplacement(deps, direction);
+		assert.ok(plan);
+		disk.beforeRequest = async (method, _, path) => {
+			if (method === "DELETE" && path === "vault/" + lock) {
+				throw new UploadRefused("interrupted lock cleanup");
+			}
+		};
+		assert.equal(
+			(await applyForceReplacement(deps, plan, "without-backup"))
+				.completed,
+			false,
+		);
+		disk.beforeRequest = undefined;
+		const checkpoint = JSON.parse(saved) as ForceRecovery;
+		assert.ok(disk.folders.has("vault/" + folder));
+		for (const path of [prefix, nested, lock]) {
+			assert.deepEqual(disk.files.get("vault/" + path), bytes(path));
+		}
+		const action = {
+			location: "remote",
+			kind: "file",
+			path: lock,
+		} as const;
+		assert.deepEqual(checkpoint.direct!.pendingDeletes, [action]);
+		for (const invalid of [
+			{ ...action, kind: "dir", path: folder },
+			{ ...action, path: nested },
+			{ ...action, path: prefix },
+			{ ...action, location: "local" },
+		] as const) {
+			const unsafe = structuredClone(checkpoint);
+			unsafe.direct!.pendingDeletes = [invalid];
+			await assert.rejects(
+				resumeForceReplacement(deps, unsafe),
+				/saved selection/,
+			);
+		}
+		const retry = await resumeForceReplacement(deps, checkpoint);
+		const result = await applyForceReplacement(
+			deps,
+			retry,
+			"without-backup",
+		);
+		assert.ok(result.completed, direction);
+		await owner.full();
+		assert.deepEqual(Object.keys((await owner.canonical()).files), []);
+		assert.equal(owner.vault.files.size, 0);
+		assert.equal(disk.files.has("vault/" + lock), false);
+		assert.ok(disk.folders.has("vault/" + folder));
+		for (const path of [prefix, nested]) {
+			assert.deepEqual(disk.files.get("vault/" + path), bytes(path));
+		}
+	}
+});
+
 test("Force preserves a replacement file at a pending directory deletion across restart", async (context) => {
 	const make = managedDevices(context);
 	const disk = new MemoryDisk();
 	const owner = make(disk, "changed-type", null);
+	owner.settings.syncHiddenFiles = true;
 	owner.vault.put("A.md", bytes("selected"));
 	owner.vault.put("A.md-extra", bytes("independent"));
 	disk.folders.add("vault/A.md");
@@ -748,6 +1040,7 @@ test("Force preserves a replacement file at a pending directory deletion across 
 		owner.vault,
 		await owner.saved(),
 	);
+	restarted.settings.syncHiddenFiles = true;
 	restarted.engine.setForceReplacementPorts(ports);
 	assert.equal((await restarted.engine.fullSync()).success, false);
 	assert.deepEqual(disk.files.get("vault/A.md"), bytes("late file"));
@@ -817,7 +1110,9 @@ test("Force recovery keeps a pending file delete when its remote path becomes a 
 							(method === "DELETE" && path === target) ||
 							(endpoint === "/upload" && path === upload)
 						) {
-							throw new Error("synthetic interrupted transfer");
+							throw new UploadRefused(
+								"synthetic interrupted transfer",
+							);
 						}
 					};
 					const partial = await applyForceReplacement(
@@ -1346,10 +1641,14 @@ test("Force stops canonical writes at dispatch and retry after lifecycle revocat
 				};
 				const plan = await prepareForceReplacement(deps, direction);
 				assert.ok(plan);
+				let canonicalPuts = 0;
 				const sentAfterRevocation: string[] = [];
 				disk.beforeRequest = async (method, _endpoint, path) => {
 					if (method === "GET" || path !== canonicalPath) {
 						return;
+					}
+					if (method === "PUT") {
+						canonicalPuts++;
 					}
 					if (revoked) {
 						sentAfterRevocation.push(method);
@@ -1357,7 +1656,7 @@ test("Force stops canonical writes at dispatch and retry after lifecycle revocat
 						(boundary === "delete-retry" && method === "DELETE") ||
 						(boundary === "put-retry" && method === "PUT")
 					) {
-						throw new Error(
+						throw new UploadRefused(
 							"synthetic transport failure before acceptance",
 						);
 					}
@@ -1396,7 +1695,12 @@ test("Force stops canonical writes at dispatch and retry after lifecycle revocat
 					plan,
 					"without-backup",
 				);
-				assert.equal(revoked, true);
+				if (boundary === "put-retry") {
+					// A lost initial response cannot permit a second destructive publication.
+					assert.equal(canonicalPuts, 1);
+				} else {
+					assert.equal(revoked, true);
+				}
 				assert.deepEqual(sentAfterRevocation, []);
 				assert.equal(result.completed, false);
 				assert.equal(saved.checkpoint?.id, plan.recovery.id);
@@ -1519,7 +1823,7 @@ test("Force remote verifies the selected local archive before deletion and retri
 			endpoint === "/upload" &&
 			path.startsWith("vault/.backup/")
 		) {
-			throw new Error("Synthetic archive upload failure");
+			throw new UploadRefused("Synthetic archive upload failure");
 		}
 	};
 	const remove = owner.vault.remove.bind(owner.vault);
@@ -1725,7 +2029,7 @@ test("Force recovery never deletes new file or directory blockers outside its ex
 				owner.vault.put(source, bytes("selected"));
 				disk.beforeRequest = async (method, endpoint) => {
 					if (method === "PUT" && endpoint === "/upload") {
-						throw new Error("synthetic failed upload");
+						throw new UploadRefused("synthetic failed upload");
 					}
 				};
 			} else {
@@ -1805,7 +2109,7 @@ test("remote Force copies into a hidden config directory and resumes its own mat
 	const disk = new MemoryDisk();
 	const make = managedDevices(context);
 	const owner = make(disk, "hidden-copy", null);
-	owner.settings.syncDotObsidian = true;
+	owner.settings.syncHiddenFiles = true;
 	const config = owner.vault.configDir;
 	const path = `${config}/snippets/new.css`;
 	const retained = `${config}/snippets/keep.css`;
@@ -1865,7 +2169,7 @@ test("remote Force copies into a hidden config directory and resumes its own mat
 		owner.vault,
 		await owner.saved(),
 	);
-	restarted.settings.syncDotObsidian = true;
+	restarted.settings.syncHiddenFiles = true;
 	const deps = {
 		...ports,
 		client: restarted.client,
@@ -1882,14 +2186,17 @@ test("remote Force copies into a hidden config directory and resumes its own mat
 	});
 	restarted.assertLocal(colliding, "late collision");
 	restarted.vault.remove(colliding);
-	await restarted.full();
+	const resumedResult = await restarted.engine.fullSync();
+	assert.equal(resumedResult.replacementCommitted, true);
+	assert.equal(resumedResult.success, false);
 	assert.equal(saved, null);
 	const canonical = await restarted.canonical();
 	assert.equal(canonical.epoch, checkpoint.epoch);
 	assert.ok(canonical.files[path]);
 	restarted.assertLocal(retained, "preserved");
 	restarted.assertLocal(unrelated, "other casing");
-
+	// Force preserves these raw names. Ordinary sync now detects both and refuses the alias.
+	restarted.settings.excludePatterns = [retained, unrelated];
 	await restarted.full();
 	assert.deepEqual(await restarted.canonical(), canonical);
 	assert.deepEqual(disk.files.get(`vault/${path}`), bytes("incoming"));
@@ -2015,5 +2322,203 @@ test("remote Force distinguishes absent source from malformed copy metadata", as
 			owner.assertLocal(path, "source");
 			assert.equal((await owner.canonical()).epoch, checkpoint.epoch);
 		});
+	}
+});
+
+test("Force copy preserves a file created while its parent is checked", async (t) => {
+	const disk = new MemoryDisk();
+	const a = managedDevices(t)(disk, "late-local", null);
+	disk.folders.add("vault/Tree");
+	disk.files.set("vault/Tree/note.md", bytes("remote"));
+	a.settings.syncPatterns = ["Tree/**"];
+	const deps = { ...a, persist: async () => {}, password: async () => null };
+	const plan = await prepareForceReplacement(deps, "from_remote");
+	assert.ok(plan);
+	const storage = a.vault.adapter;
+	const exists = storage.exists.bind(storage);
+	const stat = storage.stat.bind(storage);
+	let checked = false,
+		created = false;
+	storage.exists = async (p) => {
+		const seen = await exists(p);
+		if (p === "Tree/note.md" && !seen) {
+			checked = true;
+		}
+		return seen;
+	};
+	storage.stat = async (p) => {
+		if (p === "Tree" && checked && !created) {
+			created = true;
+			a.vault.put("Tree/note.md", bytes("late"), false);
+		}
+		return stat(p);
+	};
+	const result = await applyForceReplacement(deps, plan, "without-backup");
+	assert.equal(created, true);
+	a.assertLocal("Tree/note.md", "late");
+	assert.deepEqual(disk.files.get("vault/Tree/note.md"), bytes("remote"));
+	assert.equal(result.completed, false);
+});
+
+test("full can start a saved Force only against its unchanged pre-reset index", async (t) => {
+	const make = managedDevices(t);
+	for (const change of ["none", "foreign", "unconfirmed"]) {
+		const disk = new MemoryDisk();
+		const a = make(disk, "a", null);
+		a.vault.put("a.md", bytes("base"));
+		await a.full();
+		a.vault.put("a.md", bytes("local"));
+		let saved: ForceRecovery | null = null;
+		const ports = {
+			getRecovery: () => saved,
+			password: async () => null,
+			persist: async (state: ForceRecovery | null) => {
+				const first = !saved;
+				saved = structuredClone(state);
+				if (first && change !== "unconfirmed") {
+					throw new Error("stop after the first checkpoint");
+				}
+			},
+		};
+		const deps = { ...a, ...ports };
+		const plan = await prepareForceReplacement(deps, "from_local");
+		assert.ok(plan);
+		if (change === "unconfirmed") {
+			disk.beforeRequest = async (method, _, path) => {
+				if (
+					method === "DELETE" &&
+					path === "vault/.obsidian-sync-index.json"
+				) {
+					throw new Error("reset response lost");
+				}
+			};
+			assert.equal(
+				(await applyForceReplacement(deps, plan, "without-backup"))
+					.completed,
+				false,
+			);
+			disk.beforeRequest = undefined;
+		} else {
+			await assert.rejects(
+				applyForceReplacement(deps, plan, "without-backup"),
+				/first checkpoint/,
+			);
+		}
+		const suspended = ports.getRecovery();
+		assert.ok(suspended);
+		if (change === "foreign") {
+			const b = make(disk, "b", null);
+			await b.full();
+			b.vault.put("b.md", bytes("foreign"));
+			await b.full();
+		}
+		const before = structuredClone(disk.files);
+		let writes = 0;
+		disk.beforeRequest = async (method) => {
+			if (method !== "GET") {
+				writes++;
+			}
+		};
+		const restarted = make(disk, "a", null, a.vault, a.crash());
+		restarted.engine.setForceReplacementPorts(ports);
+		const result = await restarted.engine.fullSync();
+		if (change === "none") {
+			assert.ok(result.success);
+			assert.equal((await restarted.canonical()).epoch, suspended.epoch);
+			assert.equal(saved, null);
+			assert.deepEqual(disk.files.get("vault/a.md"), bytes("local"));
+		} else {
+			assert.equal(result.success, false);
+			assert.deepEqual(disk.files, before);
+			assert.equal(writes, 0);
+			assert.ok(ports.getRecovery());
+		}
+	}
+});
+
+test("Force never repeats an initial reset or marker after losing its response", async (t) => {
+	for (const boundary of ["DELETE", "PUT"]) {
+		const disk = new MemoryDisk();
+		const make = managedDevices(t);
+		const a = make(disk, "a", null, undefined, undefined, {
+			maxRetries: 1,
+		});
+		const b = make(disk, "b", null);
+		a.vault.put("a.md", bytes("former"));
+		b.vault.put("b.md", bytes("successor"));
+		const ports = { persist: async () => {}, password: async () => null };
+		const old = { ...a, ...ports };
+		const next = { ...b, ...ports };
+		const plan = await prepareForceReplacement(old, "from_local");
+		assert.ok(plan);
+		let snapshot: Map<string, ArrayBuffer> | undefined;
+		disk.afterRequest = async (method, _, path) => {
+			if (
+				method !== boundary ||
+				path !== "vault/.obsidian-sync-index.json"
+			) {
+				return;
+			}
+			disk.afterRequest = undefined;
+			const successor = await prepareForceReplacement(next, "from_local");
+			assert.ok(successor);
+			assert.ok(
+				(await applyForceReplacement(next, successor, "without-backup"))
+					.completed,
+			);
+			snapshot = structuredClone(disk.files);
+			throw new Error("Response lost after application");
+		};
+		const result = await applyForceReplacement(old, plan, "without-backup");
+		assert.ok(snapshot);
+		assert.deepEqual(disk.files, snapshot);
+		assert.equal(result.completed, false);
+	}
+});
+
+test("plaintext Force skips DELETE of an absent manifest and checks the final state", async (t) => {
+	const make = managedDevices(t);
+	for (const late of [false, true]) {
+		const disk = new MemoryDisk(),
+			owner = make(disk, "a", null);
+		owner.vault.put("note.md", bytes("one"));
+		await owner.full();
+		const plan = await prepareForceReplacement(
+			{ ...owner, persist: async () => {}, password: async () => null },
+			"from_local",
+		);
+		assert.ok(plan);
+		confirmForceReplacementPlan(plan);
+		const path = "vault/.obsidian-encrypt.json";
+		let deletes = 0,
+			seen = false;
+		const read = owner.client.getResource.bind(owner.client);
+		owner.client.getResource = async (...args) => {
+			const found = await read(...args);
+			if (late && args[0] === path && !found && seen) {
+				disk.files.set(path, bytes("new"));
+			}
+			return found;
+		};
+		disk.beforeRequest = async (method, _, target) => {
+			if (method === "DELETE" && target === path) {
+				deletes++;
+			}
+			if (method === "PUT" && target === "vault/note.md") {
+				seen = true;
+			}
+		};
+		owner.engine.setForceReplacementPorts({
+			persist: async () => {},
+			password: async () => null,
+		});
+		const result = await owner.engine.forceSyncFromLocal({
+			forceReplacement: { plan, backupMode: "without-backup" },
+		});
+		assert.equal(deletes, 0);
+		assert.equal(result.success, !late);
+		if (late) {
+			assert.deepEqual(disk.files.get(path), bytes("new"));
+		}
 	}
 });

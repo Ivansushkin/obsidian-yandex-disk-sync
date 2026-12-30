@@ -807,6 +807,22 @@
 	}
 }
 
+.yd-hidden-filter {
+	overflow-wrap: anywhere;
+}
+
+.yd-hidden-filter > div:not(:empty) {
+	margin-top: var(--size-4-1, 4px);
+	color: var(--text-accent);
+}
+
+.yd-hidden-filter button {
+	margin-top: var(--size-4-2, 8px);
+	max-width: 100%;
+	height: auto;
+	white-space: normal;
+}
+
 /* Notices belong to the settings view rather than the workspace. */
 .yd-settings-notices {
 	position: sticky;
@@ -814,6 +830,7 @@
 	z-index: 2;
 	pointer-events: none;
 }
+
 .yd-settings-notice {
 	background: var(--background-secondary);
 	color: var(--text-normal);
@@ -824,6 +841,18 @@
 	white-space: pre-wrap;
 	overflow-wrap: anywhere;
 }
+
+.yd-settings-notices .yd-settings-notice {
+	box-sizing: border-box;
+	width: fit-content;
+	max-width: min(100%, 60ch);
+	margin-inline: auto;
+	padding: 6px 12px;
+	font-size: var(--font-ui-small);
+	line-height: 1.4;
+	box-shadow: var(--shadow-s);
+}
+
 .yd-settings-notice[hidden] {
 	display: none;
 }

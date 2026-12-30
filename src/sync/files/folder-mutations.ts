@@ -1,4 +1,5 @@
 import type {
+	PendingPhysicalAction,
 	IndexMove,
 	PendingMutation,
 	SyncIndex,
@@ -10,7 +11,7 @@ import { runWithConcurrencySettled } from "../../utils/semaphore";
 import { IndexManager } from "../canonical/manager";
 import {
 	canApplyDestructiveFolderMutation,
-	collectFolderDeleteTargets,
+	selectFolderDeleteTargets,
 } from "../canonical/mutation-rules";
 import type { IndexSaveCallback, SyncGuardResult } from "../contracts";
 import {
@@ -99,6 +100,51 @@ export function getOrCreateFolderMutation(
 	});
 }
 
+/** Count each child once, including cancellations whose physical action has already retired. */
+async function settleFolderDeletes(
+	deps: Dependencies,
+	actions: PendingPhysicalAction[],
+	stage: string,
+) {
+	const results = await runWithConcurrencySettled(
+		actions.map(
+			(action) => () =>
+				fileOperations.deleteRemoteFile(
+					deps.fileOperations,
+					action.path,
+				),
+		),
+		Math.min(Math.max(1, deps.settings.maxConcurrency || 4), 4),
+	);
+	const pending = new Set(
+		deps.indexManager
+			.getPendingPhysicalActions()
+			.map((action) => action.id),
+	);
+	const completed = actions.filter((action, i) => {
+		const result = results[i];
+		return (
+			result?.status === "fulfilled" &&
+			result.value === "completed" &&
+			!pending.has(action.id)
+		);
+	});
+	const cancelled = results.filter(
+		(result) =>
+			result.status === "fulfilled" && result.value === "cancelled",
+	).length;
+	await fileOperations.pruneRemoteFolders(
+		deps.fileOperations,
+		completed.map((action) => action.path),
+	);
+	await deps.indexSaveCallback?.();
+	return {
+		unresolved: actions.length - completed.length,
+		cancelled,
+		retryFailure: firstRejectedFailure(results, stage),
+	};
+}
+
 /** Publish a causal folder tombstone before guarded physical deletion. */
 export async function deleteFolderNow(
 	deps: Dependencies,
@@ -119,53 +165,81 @@ export async function deleteFolderNow(
 	}
 	deps.realtimeGuardValidationToken = guard.validationToken;
 	const canonical = await deps.indexManager.refreshCanonicalForMutation();
-	const recoveryActions = context.mutationId
-		? deps.indexManager
-				.getPendingPhysicalActions()
-				.filter(
-					(action) =>
-						action.parentMutationId === context.mutationId &&
-						action.origin === "folder-delete",
-				)
-		: [];
-	if (recoveryActions.length > 0) {
-		const results = await runWithConcurrencySettled(
-			recoveryActions.map((action) => async () => {
-				await fileOperations.deleteRemoteFile(
-					deps.fileOperations,
-					action.path,
-				);
-			}),
-			Math.min(Math.max(1, deps.settings.maxConcurrency), 4),
-		);
-		const unresolved = recoveryActions.filter((action) =>
-			deps.indexManager
-				.getPendingPhysicalActions()
-				.some((candidate) => candidate.id === action.id),
-		).length;
-		if (deps.indexSaveCallback) {
-			await deps.indexSaveCallback();
-		}
+	const observedEpoch = deps.indexManager.getObservedEpoch();
+	if (observedEpoch && observedEpoch !== canonical.epoch) {
+		// Keep the old queue intact until full sync has adopted the replacement.
+		deps.syncReconciliation.epochReplacementPending = true;
 		return {
-			status: unresolved > 0 ? "retry" : "completed",
+			status: "retry",
+			canonicalRevision: canonical.revision,
+			epoch: context.epoch,
+			reason: "epoch-replaced",
+		};
+	}
+	const { mutationId, mutationSeq } = context;
+	const applied = canonical.appliedMutationSeq[deps.settings.deviceId] ?? 0;
+	if (mutationId !== undefined || mutationSeq !== undefined) {
+		if (
+			context.epoch !== canonical.epoch ||
+			mutationSeq === undefined ||
+			mutationId !== `${deps.settings.deviceId}:${mutationSeq}`
+		) {
+			return {
+				status: "retry",
+				canonicalRevision: canonical.revision,
+				epoch: context.epoch,
+				reason: "folder-delete-receipt-mismatch",
+			};
+		}
+	}
+	const recoveryActions =
+		mutationId && mutationSeq !== undefined && applied >= mutationSeq
+			? deps.indexManager
+					.getPendingPhysicalActions()
+					.filter(
+						(action) =>
+							action.epoch === canonical.epoch &&
+							action.parentMutationId === mutationId &&
+							action.origin === "folder-delete" &&
+							deps.fileOperations.vaultAdapter.shouldSync(
+								action.path,
+							),
+					)
+			: [];
+	// A crash can leave just the receipt after a cancelled child DELETE.
+	// Even a fully applied watermark cannot prove that the surviving bytes were merged.
+	if (mutationId && mutationSeq !== undefined && applied >= mutationSeq) {
+		deps.indexManager.confirmMutation(mutationId);
+		const cleanup = await settleFolderDeletes(
+			deps,
+			recoveryActions,
+			"folder-delete-recovery",
+		);
+		return {
+			status: "retry",
 			canonicalRevision: canonical.revision,
 			epoch: canonical.epoch,
-			mutationId: context.mutationId,
-			mutationSeq: context.mutationSeq,
-			unresolved,
-			retryFailure: firstRejectedFailure(
-				results,
-				"folder-delete-recovery",
-			),
-			reason:
-				unresolved > 0 ||
-				results.some((result) => result.status === "rejected")
-					? "folder-delete-recovery-unresolved"
-					: "folder-delete-recovered",
-		} satisfies FolderMutationOutcome;
+			mutationId,
+			mutationSeq,
+			unresolved: cleanup.unresolved,
+			retryFailure: cleanup.retryFailure,
+			requiresFullSync: "reconcile-delete",
+			reason: "folder-delete-reconcile-receipt",
+		};
 	}
-	const targets = collectFolderDeleteTargets(canonical.files, folderPath);
-	if (targets.livePaths.length === 0) {
+	const local = deps.indexManager.getLocalIndex();
+	const targets = selectFolderDeleteTargets(
+		canonical.files,
+		folderPath,
+		new Set([
+			...Object.keys(canonical.files),
+			...Object.keys(local.files),
+			...Object.keys(local.unverifiedHiddenPaths ?? {}),
+		]),
+		(child) => deps.fileOperations.vaultAdapter.shouldSync(child),
+	);
+	const { selected } = targets;
+	if (selected.length === 0) {
 		logger.info("Folder deletion completed without canonical changes", {
 			path: folderPath,
 			knownDescendants: targets.knownDescendants,
@@ -200,10 +274,22 @@ export async function deleteFolderNow(
 		await deps.indexSaveCallback();
 	}
 
+	// A full pass replays this persisted delete behind the unresolved put.
+	if (
+		deps.indexManager
+			.getPendingMutations()
+			.some((item) => item.type === "put" && item.seq < mutation.seq)
+	) {
+		return {
+			...preparedOutcome,
+			requiresFullSync: "reconcile-delete",
+			reason: "folder-delete-after-pending-put",
+		};
+	}
 	const acceptedPaths: string[] = [];
 	let survivors = 0;
 	let ambiguous = 0;
-	for (const filePath of targets.livePaths) {
+	for (const filePath of selected) {
 		const metadata = canonical.files[filePath]!;
 		const accepted = canApplyDestructiveFolderMutation(
 			metadata,
@@ -226,7 +312,7 @@ export async function deleteFolderNow(
 		mutationSeq: mutation.seq,
 		baseRevision: mutation.baseRevision,
 		knownDescendants: targets.knownDescendants,
-		liveTargets: targets.livePaths.length,
+		liveTargets: targets.liveTargets,
 		historicalTombstonesSkipped: targets.historicalTombstonesSkipped,
 		causalTargets: acceptedPaths.length,
 		survivors,
@@ -245,23 +331,24 @@ export async function deleteFolderNow(
 		};
 	}
 
-	deps.indexManager.markFolderDeleted(
-		folderPath,
-		mutation.createdAt,
-		mutation.baseRevision,
-		mutation.seq,
-	);
-	const physicalActionIds: string[] = [];
+	// Preserve the original causal boundary even for a child that survives.
+	for (const child of selected) {
+		deps.indexManager.markLocalFileDeleted(child, folderPath, mutation.seq);
+	}
+	if (!targets.mixed) {
+		deps.indexManager.markFolderDeleted(
+			folderPath,
+			mutation.createdAt,
+			mutation.baseRevision,
+			mutation.seq,
+		);
+	}
+	const physicalActions: PendingPhysicalAction[] = [];
 	for (const filePath of acceptedPaths) {
 		deps.indexManager.markRemoteFileDeleted(
 			filePath,
 			folderPath,
 			mutation.baseRevision ?? 0,
-			mutation.seq,
-		);
-		deps.indexManager.markLocalFileDeleted(
-			filePath,
-			folderPath,
 			mutation.seq,
 		);
 		const physicalAction = deps.indexManager.enqueuePhysicalAction(
@@ -278,7 +365,7 @@ export async function deleteFolderNow(
 				origin: "folder-delete",
 			},
 		);
-		physicalActionIds.push(physicalAction.id);
+		physicalActions.push(physicalAction);
 	}
 	deps.indexManager.stageMutation(mutation);
 	if (deps.indexSaveCallback) {
@@ -319,50 +406,25 @@ export async function deleteFolderNow(
 			deps.indexManager.completePhysicalAction(action.id);
 		}
 	}
-	const deletionResults = await runWithConcurrencySettled(
-		committedPaths.map((filePath) => async () => {
-			await fileOperations.deleteRemoteFile(
-				deps.fileOperations,
-				filePath,
-			);
-		}),
-		Math.min(Math.max(1, deps.settings.maxConcurrency || 4), 4),
+	const cleanup = await settleFolderDeletes(
+		deps,
+		physicalActions.filter((action) => committedPathSet.has(action.path)),
+		"folder-delete-physical",
 	);
-	await fileOperations.pruneRemoteFolders(
-		deps.fileOperations,
-		committedPaths,
-	);
-	if (deps.indexSaveCallback) {
-		await deps.indexSaveCallback();
-	}
-	const pendingActionIds = new Set(
-		deps.indexManager
-			.getPendingPhysicalActions()
-			.map((action) => action.id),
-	);
-	const remainingActions = physicalActionIds.filter((id) =>
-		pendingActionIds.has(id),
-	).length;
-	const failedActions = deletionResults.filter(
-		(result) => result.status === "rejected",
-	).length;
+	const superseded = acceptedPaths.length - committedPaths.length;
 	const diagnosticContext = {
 		path: folderPath,
 		canonicalRevision: deps.indexManager.getRemoteIndex().revision,
-		liveTargets: targets.livePaths.length,
+		liveTargets: targets.liveTargets,
 		committedTargets: committedPaths.length,
 		survivors,
-		confirmedActions: physicalActionIds.length - remainingActions,
-		remainingActions,
-		failedActions,
+		confirmedActions: committedPaths.length - cleanup.unresolved,
+		cancelledActions: cleanup.cancelled,
+		remainingActions: cleanup.unresolved - cleanup.cancelled,
 	};
-	if (
-		remainingActions > 0 ||
-		failedActions > 0 ||
-		committedPaths.length !== acceptedPaths.length
-	) {
+	if (cleanup.unresolved || superseded) {
 		logger.warn(
-			"Folder deletion completed with pending physical actions",
+			"Folder deletion requires reconciliation",
 			diagnosticContext,
 		);
 		return {
@@ -372,14 +434,12 @@ export async function deleteFolderNow(
 			mutationId: mutation.id,
 			mutationSeq: mutation.seq,
 			survivors,
-			unresolved: Math.max(
-				remainingActions + failedActions,
-				acceptedPaths.length - committedPaths.length,
-			),
-			retryFailure: firstRejectedFailure(
-				deletionResults,
-				"folder-delete-physical",
-			),
+			unresolved: cleanup.unresolved + superseded,
+			retryFailure: cleanup.retryFailure,
+			requiresFullSync:
+				cleanup.cancelled || superseded
+					? "reconcile-delete"
+					: undefined,
 			reason: "folder-delete-physical-work-unresolved",
 		};
 	}
@@ -515,14 +575,23 @@ export async function renameFolderNow(
 				.getPendingMutations()
 				.find((item) => item.id === mutationId && item.type === "move")
 		: undefined;
-	if (!mutationId || pendingMutation) {
-		await settleMovePredecessors(
+	if (
+		(!mutationId || pendingMutation) &&
+		!(await settleMovePredecessors(
 			deps.fileOperations,
 			oldPath,
 			newPath,
 			true,
 			deps.indexSaveCallback,
-		);
+		))
+	) {
+		return {
+			status: "retry",
+			canonicalRevision: null,
+			epoch: context.epoch,
+			requiresFullSync: "reconcile-rename",
+			reason: "move-predecessor-pending",
+		};
 	}
 	const guard = await deps.getSyncGuardResult(false);
 	if (guard.blockReason) {
@@ -608,6 +677,26 @@ export async function renameFolderNow(
 			canonical.revision,
 			canonical.epoch,
 		);
+	}
+	const prefix = oldPath.replace(/\/+$/, "") + "/";
+	if (
+		Object.entries(canonical.files).some(
+			([path, meta]) =>
+				!meta.deleted &&
+				path.startsWith(prefix) &&
+				(!deps.fileOperations.vaultAdapter.shouldSync(path) ||
+					!deps.fileOperations.vaultAdapter.shouldSync(
+						newPath + "/" + path.slice(prefix.length),
+					)),
+		)
+	) {
+		return {
+			status: "retry",
+			canonicalRevision: canonical.revision,
+			epoch: canonical.epoch,
+			requiresFullSync: "reconcile-rename",
+			reason: "mixed-folder-requires-file-reconciliation",
+		};
 	}
 	const mutation = getOrCreateFolderMutation(
 		deps,

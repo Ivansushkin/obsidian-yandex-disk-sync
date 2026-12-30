@@ -1,9 +1,9 @@
 import { builtinModules } from "node:module";
-import { readFileSync, readdirSync } from "node:fs";
+import { readFileSync, readdirSync, statSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import process from "node:process";
-import { validateScenarioCatalog } from "./scenario-catalog.mjs";
-import { readLocalPluginPath } from "./local-build-env.mjs";
+import { checkProjectScenarios } from "./check-scenarios.mjs";
+import { readLocalPluginPaths } from "./local-build-env.mjs";
 
 function readJson(path) {
 	return JSON.parse(readFileSync(path, "utf8"));
@@ -130,7 +130,12 @@ if (
 ) {
 	fail("local .env must not be tracked");
 }
-readLocalPluginPath();
+for (const dir of readLocalPluginPaths()) {
+	const target = statSync(dir, { throwIfNoEntry: false });
+	if (target && !target.isDirectory()) {
+		fail("Plugin installation paths in .env must point to directories.");
+	}
+}
 
 const assets = readdirSync("build").sort();
 const expectedAssets = ["main.js", "manifest.json", "styles.css"];
@@ -158,17 +163,7 @@ for (const name of forbiddenImports) {
 	}
 }
 
-const catalog = readFileSync("docs/SYNC_USER_SCENARIOS.md", "utf8");
-const smokeTests = readFileSync("docs/SMOKE_TESTS.md", "utf8");
-const testSources = readdirSync("tests")
-	.filter((name) => name.endsWith(".test.ts"))
-	.map((name) => readFileSync(`tests/${name}`, "utf8"));
-const scenarioErrors = validateScenarioCatalog(
-	catalog,
-	testSources,
-	smokeTests,
-	packageJson.scripts ?? {},
-);
+const { errors: scenarioErrors } = checkProjectScenarios(packageJson.scripts);
 if (scenarioErrors.length > 0) {
 	fail(`scenario catalogue is invalid: ${scenarioErrors.join("; ")}`);
 }

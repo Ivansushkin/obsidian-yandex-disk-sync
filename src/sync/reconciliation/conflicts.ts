@@ -8,6 +8,7 @@ import {
 	getDirectory,
 	getExtension,
 } from "../../utils/path-utils";
+import { computeSha256 } from "../../utils/hash-utils";
 import { logger } from "../../utils/logger";
 import { getRecordValue } from "../../utils/record-utils";
 import {
@@ -15,10 +16,48 @@ import {
 	getPublishedFolderDeletion,
 } from "../canonical/mutation-rules";
 import {
+	sameLogicalState,
 	getRemotePhysicalDrift,
 	hasCanonicalMetadataChanged,
 	hasLocalContentChanged,
 } from "../local/baseline-rules";
+
+/** Both the publisher and a returning uploader must find exactly the same conflict paths. */
+export async function conflictCandidates(
+	path: string,
+	sha256: string,
+): Promise<string[]> {
+	const key = await computeSha256(
+		new TextEncoder().encode(`${path}\0${sha256}`).buffer,
+	);
+	const dir = getDirectory(path);
+	const name = getFileName(path);
+	const ext = getExtension(path);
+	const suffix = ext ? "." + ext : "";
+	const stem =
+		(dir ? dir + "/" : "") +
+		name.slice(0, name.length - suffix.length) +
+		"_conflict_" +
+		key;
+	return Array.from(
+		{ length: 32 },
+		(_, n) => stem + (n ? "_" + n : "") + suffix,
+	);
+}
+
+/** A migrated copy cannot prove recreation after an exact delete until the first reconciliation. */
+export function isUnobservedExactDeletion(
+	canonical: FileMetadata | null | undefined,
+	baseline: FileMetadata | null | undefined,
+	local: FileMetadata | null | undefined,
+	unverifiedHidden: boolean,
+): boolean {
+	return (
+		canonical?.deleted === true &&
+		!canonical.deletedByFolder &&
+		((!baseline && !local) || unverifiedHidden)
+	);
+}
 
 export class ConflictResolver {
 	/**
@@ -44,6 +83,16 @@ export class ConflictResolver {
 			const physical = remoteFiles.get(path) ?? null;
 			const baseline = getRecordValue(previousBaseline, path) ?? null;
 			const canonicalEntry = getRecordValue(canonicalFiles, path) ?? null;
+			// A replacement can intentionally omit filtered physical files from its new index.
+			if (!canonicalEntry && physical && !local) {
+				operations.push({
+					action: "download",
+					path,
+					remoteMeta: physical,
+					reason: "Untracked physical file survived replacement",
+				});
+				continue;
+			}
 			const remoteLive =
 				canonicalEntry && !canonicalEntry.deleted
 					? {
@@ -55,19 +104,21 @@ export class ConflictResolver {
 								physical?.remoteFingerprint ??
 								canonicalEntry.remoteFingerprint,
 						}
-					: null;
+					: canonicalEntry
+						? null
+						: physical;
 
-			const baselineLive = baseline !== null && !baseline.deleted;
-			const localChanged = baselineLive
-				? local === null || local.sha256 !== baseline.sha256
-				: local !== null;
-			const logicalRemoteChanged = baselineLive
-				? remoteLive === null || remoteLive.sha256 !== baseline.sha256
-				: remoteLive !== null;
-			const physicalRemoteChanged = remoteLive
-				? physical === null ||
-					(getRemotePhysicalDrift(physical, canonicalEntry) ?? false)
-				: false;
+			const localChanged = !sameLogicalState(local, baseline);
+			const logicalRemoteChanged = !sameLogicalState(
+				remoteLive,
+				baseline,
+			);
+			const physicalRemoteChanged =
+				remoteLive && canonicalEntry
+					? physical === null ||
+						(getRemotePhysicalDrift(physical, canonicalEntry) ??
+							false)
+					: false;
 			const remoteChanged = logicalRemoteChanged || physicalRemoteChanged;
 
 			let operation: SyncOperation;
@@ -147,12 +198,16 @@ export class ConflictResolver {
 				operations.push(operation);
 			}
 		}
-		return operations.map((operation) =>
-			this.withCausalOrigin(
+		return operations.map((operation) => {
+			// Absence in a replacement epoch already authorizes receiving the removal.
+			if (operation.action === "delete_local") {
+				return { ...operation, causalOrigin: "apply-canonical" };
+			}
+			return this.withCausalOrigin(
 				operation,
 				getRecordValue(canonicalFiles, operation.path),
-			),
-		);
+			);
+		});
 	}
 
 	private resolveConcurrentEpochChange(
@@ -211,7 +266,12 @@ export class ConflictResolver {
 		}
 
 		// Case 2: File only on disk (not local and not in local index)
-		if (!localMeta && remoteMeta && !localIndexMeta) {
+		if (
+			!localMeta &&
+			remoteMeta &&
+			!localIndexMeta &&
+			!remoteIndexMeta?.deleted
+		) {
 			return {
 				action: "download",
 				path,
@@ -225,7 +285,7 @@ export class ConflictResolver {
 				return {
 					action: "delete_local",
 					path,
-					reason: "Resuming a committed local physical deletion",
+					reason: "Applying an exact deletion without a confirmed recreation",
 					localMeta,
 					remoteMeta: remoteMeta || undefined,
 				};
@@ -480,22 +540,6 @@ export class ConflictResolver {
 	}
 
 	/**
-	 * Generate name for conflict copy
-	 */
-	generateConflictName(path: string, contentKey: string): string {
-		const dir = getDirectory(path);
-		const fileName = getFileName(path);
-		const ext = getExtension(path);
-		const baseName = ext ? fileName.slice(0, -(ext.length + 1)) : fileName;
-
-		const conflictName = `${baseName}_conflict_${contentKey}${
-			ext ? "." + ext : ""
-		}`;
-
-		return dir ? `${dir}/${conflictName}` : conflictName;
-	}
-
-	/**
 	 * Collect all files for synchronization from both sources
 	 */
 	collectAllPaths(
@@ -535,6 +579,7 @@ export class ConflictResolver {
 		pendingLocalDeletes: ReadonlySet<string> = new Set(),
 		replayedFolderChildren: ReadonlySet<string> = new Set(),
 		verifiedRemotePaths: ReadonlySet<string> = new Set(),
+		unverifiedHiddenPaths: Readonly<Record<string, string | null>> = {},
 	): SyncOperation[] {
 		const allPaths = this.collectAllPaths(
 			localFiles,
@@ -548,7 +593,11 @@ export class ConflictResolver {
 		for (const path of allPaths) {
 			const localMeta = localFiles.get(path) || null;
 			const remoteMeta = remoteFiles.get(path) || null;
-			const localIndexMeta = getRecordValue(localIndex, path) ?? null;
+			const migrated = getRecordValue(unverifiedHiddenPaths, path);
+			// An old observation may identify unchanged bytes, never a deletion by absence.
+			const localIndexMeta =
+				getRecordValue(localIndex, path) ??
+				(localMeta && migrated === localMeta.sha256 ? localMeta : null);
 			const remoteIndexMeta = getRecordValue(remoteIndex, path) ?? null;
 			const replayedFolderChild = replayedFolderChildren.has(path);
 			const liveFolderSurvivor =
@@ -583,7 +632,14 @@ export class ConflictResolver {
 			);
 			const folderTombstone =
 				publishedFolder ?? findFolderTombstone(path, folderTombstones);
+			const unobservedDeletion = isUnobservedExactDeletion(
+				remoteIndexMeta,
+				localIndexMeta,
+				localMeta,
+				migrated !== undefined,
+			);
 			const tombstoneApplies =
+				!unobservedDeletion &&
 				!liveFolderSurvivor &&
 				folderTombstone !== null &&
 				(publishedFolder !== null ||
@@ -673,7 +729,7 @@ export class ConflictResolver {
 				localIndexMeta,
 				remoteIndexMeta,
 				syncStartTime,
-				pendingLocalDeletes.has(path),
+				pendingLocalDeletes.has(path) || unobservedDeletion,
 			);
 
 			if (operation.action !== "none") {

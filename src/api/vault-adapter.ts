@@ -1,3 +1,4 @@
+import { LocalFolderBlocksFileError } from "../sync/canonical/errors";
 import { ForceScopeConflictError } from "../force-errors";
 import { OperationFailure, ConcurrentSyncChangeError } from "../errors";
 /**
@@ -12,13 +13,18 @@ import {
 	normalizePath as obsidianNormalize,
 } from "obsidian";
 import type { FileMetadata, YandexDiskSyncSettings } from "../types";
-import { computeSha256 } from "../utils/hash-utils";
+import { computeSha256, computeSha256FromString } from "../utils/hash-utils";
 import {
 	normalizePath,
 	shouldSyncFile,
+	shouldTraverseSyncDirectory,
 	shouldInspectRawSyncPath,
 	getDirectory,
+	isInUnavailableDirectory,
+	getPortablePathKey,
+	hasHiddenSegment,
 	hasPortablePathCollision,
+	PortablePathIndex,
 	getAncestorDirectories,
 	assertForcePath,
 	isForceSourcePath,
@@ -31,7 +37,9 @@ import { runWithConcurrency } from "../utils/semaphore";
 
 export interface LocalWriteGuard {
 	expectedSha256: string | null;
+	incomingSha256: string;
 	validateBeforeWrite?: () => Promise<void>;
+	hasPortableCollision?: (path: string) => boolean;
 	beforeWrite?: () => void | (() => void);
 }
 
@@ -42,9 +50,16 @@ export class LocalFileChangedError extends ConcurrentSyncChangeError {
 }
 
 export class VaultAdapter {
+	private static readonly activeIncoming = new Set<string>();
 	private app: App;
 	private settings: YandexDiskSyncSettings;
 	private localObservationReader?: (paths: readonly string[]) => number;
+	private captureWriteLifetime?: () => () => void;
+
+	/** Capture the owning engine's generation before preparing a local publication. */
+	setWriteLifetimeGuard(capture: () => () => void): void {
+		this.captureWriteLifetime = capture;
+	}
 
 	/** Reuse the lifecycle-owned watcher instead of registering a second observer. */
 	setLocalObservationReader(
@@ -82,35 +97,70 @@ export class VaultAdapter {
 		return this.app.vault;
 	}
 
-	/**
-	 * Get list of all files for synchronization
-	 */
-	getAllSyncableFiles(): TFile[] {
-		const allFiles = this.vault.getFiles();
-		const configDir = this.app.vault.configDir;
-
-		logger.debug(`Total files in vault: ${allFiles.length}`);
-		logger.debug(`Config dir: ${configDir}`);
-		logger.debug(
-			`Sync patterns: ${JSON.stringify(this.settings.syncPatterns)}`,
-		);
-		logger.debug(
-			`Exclude patterns: ${JSON.stringify(this.settings.excludePatterns)}`,
-		);
-		logger.debug(`Sync .obsidian: ${this.settings.syncDotObsidian}`);
-
-		const syncableFiles = allFiles.filter((file) => {
-			return shouldSyncFile(
-				file.path,
-				this.settings.syncPatterns,
-				this.settings.excludePatterns,
-				this.settings.syncDotObsidian,
-				configDir,
-			);
-		});
-
-		logger.debug(`Files for synchronization: ${syncableFiles.length}`);
-		return syncableFiles;
+	/** Enumerate selected paths independently of Vault indexing or prior baselines. */
+	async listSyncablePaths(
+		unavailable?: Map<string, unknown>,
+	): Promise<string[]> {
+		const paths = new Set<string>();
+		const directories = new Set([""]);
+		const { syncPatterns, excludePatterns, syncHiddenFiles } =
+			this.settings;
+		for (const dir of directories) {
+			// Do not follow an unbounded chain of linked directories.
+			if (dir.split("/").length > 256) {
+				throw new Error(
+					"Local directory depth exceeds the safe traversal limit",
+				);
+			}
+			let listed;
+			try {
+				listed = await this.vault.adapter.list(dir);
+			} catch (error) {
+				if (!dir || !unavailable) {
+					throw error;
+				}
+				unavailable.set(dir, error);
+				continue;
+			}
+			for (const path of [...listed.files, ...listed.folders]) {
+				assertForcePath(path);
+				if (getDirectory(path) !== dir) {
+					throw new Error("Local listing escaped its parent");
+				}
+			}
+			for (const path of listed.folders) {
+				if (
+					shouldTraverseSyncDirectory(
+						path,
+						syncPatterns,
+						excludePatterns,
+						syncHiddenFiles,
+						this.vault.configDir,
+						this.settings.hiddenPatternMode === "explicit",
+					)
+				) {
+					directories.add(path);
+				}
+			}
+			for (const path of listed.files) {
+				if (this.shouldSync(path)) {
+					paths.add(path);
+				}
+			}
+		}
+		for (const file of this.vault.getFiles()) {
+			if (
+				!paths.has(file.path) &&
+				!isInUnavailableDirectory(file.path, unavailable) &&
+				this.shouldSync(file.path)
+			) {
+				throw new LocalFileChangedError();
+			}
+		}
+		if (hasPortablePathCollision(paths, [...directories].filter(Boolean))) {
+			throw new Error("Portable local path collision");
+		}
+		return [...paths];
 	}
 
 	/** Include unsynchronized files and empty folders when validating a write. */
@@ -134,14 +184,14 @@ export class VaultAdapter {
 	 * Check if file should be synchronized
 	 */
 	shouldSync(path: string): boolean {
-		const result = shouldSyncFile(
+		return shouldSyncFile(
 			path,
 			this.settings.syncPatterns,
 			this.settings.excludePatterns,
-			this.settings.syncDotObsidian,
+			this.settings.syncHiddenFiles,
 			this.app.vault.configDir,
+			this.settings.hiddenPatternMode === "explicit",
 		);
-		return result;
 	}
 
 	/** Apply shared raw-path protection before attempting filename decryption. */
@@ -150,9 +200,10 @@ export class VaultAdapter {
 			path,
 			this.settings.syncPatterns,
 			this.settings.excludePatterns,
-			this.settings.syncDotObsidian,
+			this.settings.syncHiddenFiles,
 			this.app.vault.configDir,
 			encrypted,
+			this.settings.hiddenPatternMode === "explicit",
 		);
 	}
 
@@ -166,6 +217,7 @@ export class VaultAdapter {
 		const directories: string[] = [];
 		const visit = async (directory: string) => {
 			const listed = await this.vault.adapter.list(directory);
+			const folders = new Set(listed.folders);
 			for (const path of [...listed.files, ...listed.folders]) {
 				assertForcePath(path);
 				if (getDirectory(path) !== directory) {
@@ -176,12 +228,17 @@ export class VaultAdapter {
 						? !isForceSourcePath(path, this.vault.configDir)
 						: preservesForceLocalPath(path, this.vault.configDir)
 				) {
+					// Before trashing a whole subtree, skipped local installations must veto deletion.
+					if (!source && root) {
+						throw new ForceScopeConflictError();
+					}
 					continue;
 				}
-				if (!inspect(path, listed.folders.includes(path))) {
+				const directoryEntry = folders.has(path);
+				if (!inspect(path, directoryEntry)) {
 					continue;
 				}
-				if (listed.folders.includes(path)) {
+				if (directoryEntry) {
 					directories.push(path);
 					await visit(path);
 				} else {
@@ -206,6 +263,8 @@ export class VaultAdapter {
 		path: string,
 		beforeMutation?: () => Promise<void | (() => void)>,
 		observe?: () => void | (() => void),
+		emptyOnly = false,
+		expectedHash?: string | null,
 	): Promise<void> {
 		assertForcePath(path);
 		if (
@@ -220,12 +279,22 @@ export class VaultAdapter {
 		const stat = await this.vault.adapter.stat(path);
 		if (
 			entry &&
-			(!stat || (stat.type === "folder") !== entry instanceof TFolder)
+			(!stat ||
+				(stat.type === "folder") !== entry instanceof TFolder ||
+				(emptyOnly && stat.type !== "folder") ||
+				(expectedHash && stat.type !== "file"))
 		) {
 			throw new LocalFileChangedError();
 		}
 		if (entry instanceof TFolder) {
 			const tree = await this.getForceTree(false, undefined, path);
+			if (
+				emptyOnly &&
+				(tree.files.length ||
+					tree.directories.some((child) => child !== path))
+			) {
+				throw new LocalFileChangedError();
+			}
 			if (
 				[...tree.files, ...tree.directories].some(
 					(child) => !this.vault.getAbstractFileByPath(child),
@@ -240,7 +309,16 @@ export class VaultAdapter {
 		) {
 			throw new LocalFileChangedError();
 		}
-		(assertPrepared ?? assertObserved)();
+		if (
+			entry instanceof TFile &&
+			expectedHash &&
+			(await computeSha256(await this.readForceFile(path))) !==
+				expectedHash
+		) {
+			throw new LocalFileChangedError();
+		}
+		assertObserved();
+		assertPrepared?.();
 		if (!entry) {
 			if (stat) {
 				throw new ForceScopeConflictError();
@@ -299,22 +377,29 @@ export class VaultAdapter {
 		if (parent) {
 			await this.createForceDirectory(parent, beforeMutation);
 		}
-		const file = this.getFile(path);
+		// Deletion is a separate, verified action. A copy can only create a missing target.
+		if (hasHiddenSegment(path)) {
+			await this.createHiddenFile(
+				path,
+				content,
+				{
+					expectedSha256: null,
+					incomingSha256: await computeSha256(content),
+					beforeWrite: observe,
+				},
+				beforeMutation,
+			);
+			return;
+		}
 		const assertObserved = this.captureLocalObservation([path]);
 		const stat = await this.vault.adapter.stat(path);
 		assertObserved();
-		if (stat?.type === "folder" || (stat && !file)) {
-			throw new ForceScopeConflictError();
+		if (stat || this.vault.getAbstractFileByPath(path)) {
+			throw new LocalFileChangedError();
 		}
 		beforeMutation?.();
 		await this.observeMutation(async () => {
-			if (file) {
-				await this.vault.modifyBinary(file, content);
-			} else if (!path.split("/").some((part) => part.startsWith("."))) {
-				await this.vault.createBinary(path, content);
-			} else {
-				await this.vault.adapter.writeBinary(path, content);
-			}
+			await this.vault.createBinary(path, content);
 		}, observe);
 	}
 
@@ -345,10 +430,16 @@ export class VaultAdapter {
 	}
 
 	/**
-	 * Check file existence
+	 * Return cached timestamps only. Content identity always uses the plaintext hash.
 	 */
-	fileExists(path: string): boolean {
-		return this.getFile(path) !== null;
+	getFileMtime(path: string): number | null {
+		return this.getFile(path)?.stat.mtime ?? null;
+	}
+	async fileExists(path: string): Promise<boolean> {
+		return (
+			this.getFile(path) !== null ||
+			(await this.statExact(path))?.type === "file"
+		);
 	}
 
 	/**
@@ -367,90 +458,284 @@ export class VaultAdapter {
 	/**
 	 * Check folder existence
 	 */
-	folderExists(path: string): boolean {
-		return this.getFolder(path) !== null;
+	async folderExists(path: string): Promise<boolean> {
+		return (
+			this.getFolder(path) !== null ||
+			(await this.statExact(path))?.type === "folder"
+		);
 	}
 
-	/**
-	 * Read file content as ArrayBuffer
-	 */
+	/** Check names on storage too. Vault omits dotfiles and their parents. */
+	async hasPhysicalPathCollision(path: string): Promise<boolean> {
+		assertForcePath(path);
+		let parent = "";
+		for (const name of path.split("/")) {
+			const child = parent ? parent + "/" + name : name;
+			const key = getPortablePathKey(child);
+			const { files, folders } = await this.vault.adapter.list(parent);
+			if (files.some((file) => getPortablePathKey(file) === key)) {
+				return true;
+			}
+			const matches = folders.filter(
+				(dir) => getPortablePathKey(dir) === key,
+			);
+			if (!matches.length) {
+				return false;
+			}
+			if (
+				child === path ||
+				matches.length !== 1 ||
+				matches[0] !== child
+			) {
+				return true;
+			}
+			parent = child;
+		}
+		return true;
+	}
+
+	/** A case-insensitive alias must never authorize a mutation. */
+	private async statExact(path: string) {
+		assertForcePath(path);
+		const adapter = this.vault.adapter;
+		const stat = await adapter.stat(path);
+		if (stat && !(await adapter.exists(path, true))) {
+			throw new Error("Portable local path collision");
+		}
+		return stat;
+	}
+
+	/** Prefer Vault for indexed files, otherwise read the exact storage path. */
 	async readFile(path: string): Promise<ArrayBuffer> {
 		const file = this.getFile(path);
-		if (!file) {
-			throw new ConcurrentSyncChangeError(`File not found: ${path}`);
+		if (file) {
+			return await this.vault.readBinary(file);
 		}
-		return this.vault.readBinary(file);
-	}
-
-	/**
-	 * Write file
-	 */
-	async writeFile(
-		path: string,
-		content: ArrayBuffer | string,
-		guard?: LocalWriteGuard,
-	): Promise<void> {
-		const normalizedPath = normalizePath(path);
-
-		// Ensure folder exists
-		const dir = getDirectory(normalizedPath);
-		if (dir && !this.folderExists(dir)) {
-			await this.createFolderRecursive(dir);
-		}
-
-		let assertObserved: (() => void) | undefined;
-		if (guard) {
-			await guard.validateBeforeWrite?.();
-			assertObserved = this.captureLocalObservation([normalizedPath]);
-			await this.assertLocalIdentity(
-				normalizedPath,
-				guard.expectedSha256,
-			);
-			const entries = this.getLocalPathEntries();
-			if (
-				hasPortablePathCollision(
-					[normalizedPath, ...entries.files],
-					entries.folders,
-				)
-			) {
-				throw new Error("Portable local path collision");
-			}
-		}
-		const existingFile = this.getFile(normalizedPath);
-		if (
-			guard &&
-			(guard.expectedSha256 === null ? existingFile : !existingFile)
-		) {
+		if ((await this.statExact(path))?.type !== "file") {
 			throw new LocalFileChangedError();
 		}
-		assertObserved?.();
+		return await this.vault.adapter.readBinary(path);
+	}
+
+	/** Guard both creation and replacement, then verify the bytes independently of Vault events. */
+	async writeFile(
+		path: string,
+		content: ArrayBuffer,
+		guard: LocalWriteGuard,
+	): Promise<void> {
+		assertForcePath(path);
+		const assertActive = this.captureWriteLifetime?.();
+		const dir = getDirectory(path);
+		if (dir) {
+			await this.createFolderRecursive(dir);
+		}
+		if (guard.expectedSha256 === null && hasHiddenSegment(path)) {
+			await this.createHiddenFile(path, content, guard, assertActive);
+			assertActive?.();
+			return;
+		}
+		await guard.validateBeforeWrite?.();
+		const assertObserved = this.captureLocalObservation([path]);
+		const file = this.getFile(path);
+		this.assertPortableWrite(path, guard);
+		await this.assertLocalIdentity(path, guard.expectedSha256);
+		if (this.getFile(path) !== file) {
+			throw new LocalFileChangedError();
+		}
+		// No await between the last watcher check and dispatch.
+		assertObserved();
+		assertActive?.();
 		await this.observeMutation(async () => {
-			if (existingFile) {
-				if (typeof content === "string") {
-					await this.vault.modify(existingFile, content);
-				} else {
-					await this.vault.modifyBinary(existingFile, content);
-				}
+			if (file) {
+				await this.vault.modifyBinary(file, content);
+			} else if (guard.expectedSha256 !== null) {
+				await this.vault.adapter.writeBinary(path, content);
 			} else {
 				try {
-					if (typeof content === "string") {
-						await this.vault.create(normalizedPath, content);
-					} else {
-						await this.vault.createBinary(normalizedPath, content);
-					}
+					await this.vault.createBinary(path, content);
 				} catch (error) {
 					if (
-						guard?.expectedSha256 === null &&
-						this.fileExists(normalizedPath)
+						(await this.fileExists(path)) ||
+						(await this.folderExists(path))
 					) {
 						throw new LocalFileChangedError();
 					}
 					throw error;
 				}
 			}
-		}, guard?.beforeWrite);
+		}, guard.beforeWrite);
+		await this.assertLocalIdentity(path, guard.incomingSha256);
+	}
 
-		logger.debug(`Written file: ${normalizedPath}`);
+	/** Reuse only an unchanged prefix of the live Vault listing, even when events were lost. */
+	createPortableWriteCheck(): (path: string) => boolean {
+		const previous: { path: string; folder: boolean }[] = [];
+		let index = new PortablePathIndex();
+		return (path) => {
+			const entries = this.vault.getAllLoadedFiles();
+			if (
+				entries.length < previous.length ||
+				previous.some((item, i) => {
+					const entry = entries[i]!;
+					return (
+						item.path !== entry.path ||
+						item.folder !== entry instanceof TFolder
+					);
+				})
+			) {
+				index = new PortablePathIndex();
+				previous.length = 0;
+			}
+			for (let i = previous.length; i < entries.length; i++) {
+				const entry = entries[i]!;
+				const name = entry.path;
+				const folder = entry instanceof TFolder;
+				if (
+					name &&
+					name !== "/" &&
+					!isVaultTrashPath(name) &&
+					index.inspect(name, !folder, true)
+				) {
+					// A partial insertion must not survive the next listing.
+					index = new PortablePathIndex();
+					previous.length = 0;
+					return true;
+				}
+				previous.push({ path: name, folder });
+			}
+			return index.inspect(path, true, false);
+		};
+	}
+
+	private assertPortableWrite(path: string, guard: LocalWriteGuard): void {
+		const collides =
+			guard.hasPortableCollision ?? this.createPortableWriteCheck();
+		if (collides(path)) {
+			throw new Error("Portable local path collision");
+		}
+	}
+
+	private async incomingDirectory(): Promise<string> {
+		const owner = await computeSha256FromString(this.settings.deviceId);
+		return obsidianNormalize(
+			`${this.vault.configDir}/plugins/yandex-disk-sync/incoming/${owner}`,
+		);
+	}
+
+	/** Vault.createBinary may overwrite a concurrent creation outside the Vault tree. */
+	private async createHiddenFile(
+		path: string,
+		content: ArrayBuffer,
+		guard: LocalWriteGuard,
+		assertActive?: () => void,
+	): Promise<void> {
+		const assertObserved = this.captureLocalObservation([path]);
+		const adapter = this.vault.adapter;
+		const dir = await this.incomingDirectory();
+		await this.ensureAdapterDirectory(dir);
+		const temp = `${dir}/${crypto.randomUUID()}.part`;
+		if (
+			(await this.statExact(dir))?.type !== "folder" ||
+			(await this.statExact(temp))
+		) {
+			throw new Error("Invalid incoming file location");
+		}
+		VaultAdapter.activeIncoming.add(temp);
+		try {
+			assertActive?.();
+			await adapter.writeBinary(temp, content);
+			await guard.validateBeforeWrite?.();
+			// Authority checks can wait on the network. Verify the source after that wait.
+			if (
+				(await computeSha256(await adapter.readBinary(temp))) !==
+				guard.incomingSha256
+			) {
+				throw new Error("Incoming file verification failed");
+			}
+			const occupied = await this.statExact(path);
+			if (occupied?.type === "folder") {
+				throw new LocalFolderBlocksFileError(path);
+			}
+			if (occupied || this.getFile(path)) {
+				throw new LocalFileChangedError();
+			}
+			this.assertPortableWrite(path, guard);
+			assertObserved();
+			assertActive?.();
+			const refused = await this.observeMutation(async () => {
+				try {
+					await adapter.copy(temp, path);
+					return null;
+				} catch (error) {
+					return { error };
+				}
+			}, guard.beforeWrite);
+			// Retire the watcher expectation before checking an ambiguous copy.
+			if (refused) {
+				const target = await this.statExact(path);
+				if (!target) {
+					throw refused.error;
+				}
+				if (target.type !== "file") {
+					throw new LocalFolderBlocksFileError(path);
+				}
+				await guard.validateBeforeWrite?.();
+			}
+			if (
+				(await this.statExact(path))?.type !== "file" ||
+				(await computeSha256(await adapter.readBinary(path))) !==
+					guard.incomingSha256
+			) {
+				throw new LocalFileChangedError();
+			}
+		} finally {
+			try {
+				if ((await this.statExact(temp))?.type === "file") {
+					await adapter.remove(temp);
+				}
+			} catch {
+				logger.warn("Incoming file cleanup deferred");
+			} finally {
+				VaultAdapter.activeIncoming.delete(temp);
+			}
+		}
+	}
+
+	/** Reclaim only old, installation-owned parts. Leave recent files to other running instances. */
+	async cleanupIncomingFiles(assertActive: () => void): Promise<number> {
+		if (!this.settings.deviceId) {
+			return 0;
+		}
+		const dir = await this.incomingDirectory();
+		assertActive();
+		if ((await this.statExact(dir))?.type !== "folder") {
+			return 0;
+		}
+		const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+		let removed = 0;
+		const { files } = await this.vault.adapter.list(dir);
+		for (const path of files) {
+			assertActive();
+			if (
+				getDirectory(path) !== dir ||
+				!/^([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\.part$/.test(
+					path.slice(dir.length + 1),
+				)
+			) {
+				continue;
+			}
+			const stat = await this.statExact(path);
+			assertActive();
+			if (
+				stat?.type === "file" &&
+				stat.mtime < cutoff &&
+				!VaultAdapter.activeIncoming.has(path)
+			) {
+				await this.vault.adapter.remove(path);
+				removed++;
+			}
+		}
+		return removed;
 	}
 
 	/** Revalidate the local snapshot after asynchronous preparation. */
@@ -458,7 +743,7 @@ export class VaultAdapter {
 		path: string,
 		expectedSha256: string | null,
 	): Promise<void> {
-		const actual = this.fileExists(path)
+		const actual = (await this.fileExists(path))
 			? await computeSha256(await this.readFile(path))
 			: null;
 		if (actual !== expectedSha256) {
@@ -466,28 +751,42 @@ export class VaultAdapter {
 		}
 	}
 
-	/**
-	 * Delete file
-	 */
+	/** Preserve the local trash policy when the selected file has no TFile. */
 	async deleteFile(path: string): Promise<void> {
 		const file = this.getFile(path);
 		if (file) {
 			await this.app.fileManager.trashFile(file);
-			logger.debug(`Deleted file: ${path}`);
+		} else if ((await this.statExact(path))?.type === "file") {
+			await this.vault.adapter.trashLocal(path);
+		}
+		if (await this.statExact(path)) {
+			throw new LocalFileChangedError();
 		}
 	}
 
-	/**
-	 * Create folder with parent directories
-	 */
+	/** Create only missing parents, allowing other downloads to finish first. */
 	async createFolderRecursive(path: string): Promise<void> {
 		const parts = normalizePath(path).split("/");
 		let currentPath = "";
 
 		for (const part of parts) {
 			currentPath = currentPath ? `${currentPath}/${part}` : part;
-			if (!this.folderExists(currentPath)) {
-				await this.vault.createFolder(currentPath);
+			if (await this.folderExists(currentPath)) {
+				continue;
+			}
+			try {
+				if (await this.fileExists(currentPath)) {
+					throw new Error("File blocks local folder");
+				}
+				if (hasHiddenSegment(currentPath)) {
+					await this.vault.adapter.mkdir(currentPath);
+				} else {
+					await this.vault.createFolder(currentPath);
+				}
+			} catch (error) {
+				if (!(await this.folderExists(currentPath))) {
+					throw error;
+				}
 			}
 		}
 	}
@@ -528,33 +827,43 @@ export class VaultAdapter {
 		}
 	}
 
-	/** Preserve ordinary sync's displaced local bytes in the plugin's excluded backup directory. */
+	private copyDirectory(): string {
+		return obsidianNormalize(
+			this.vault.configDir + "/plugins/yandex-disk-sync/overwritten",
+		);
+	}
+
 	async backupOverwrittenFile(
 		originalPath: string,
 		content: ArrayBuffer,
 	): Promise<string> {
 		try {
-			const configDir = this.app.vault.configDir;
-			const ts = new Date().toISOString().replace(/[:.]/g, "-");
-			const safeName = originalPath.replace(/[\\/]+/g, "__");
-			const backupName = `${safeName}_${ts}_${crypto.randomUUID()}`;
-			const backupPath = obsidianNormalize(
-				`${configDir}/plugins/yandex-disk-sync/overwritten/${backupName}`,
-			);
-			const backupDir = getDirectory(backupPath);
-			if (backupDir) {
-				await this.ensureAdapterDirectory(backupDir);
-			}
+			const backupDir = this.copyDirectory();
+			const hash = await computeSha256(content);
+			const safeName = originalPath
+				.replace(/[\\/]+/g, "__")
+				.replace(/[\r\n]/g, "_");
+			const label = Array.from(safeName).slice(-36).join("");
+			const backupName = `v2-${hash}-${crypto.randomUUID()}-${label}`;
+			const backupPath = backupDir + "/" + backupName;
+			await this.ensureAdapterDirectory(backupDir);
 			await this.vault.adapter.writeBinary(backupPath, content);
 			const backupStat = await this.vault.adapter.stat(backupPath);
 			if (
 				!backupStat ||
 				backupStat.type !== "file" ||
-				backupStat.size !== content.byteLength
+				backupStat.size !== content.byteLength ||
+				(await computeSha256(
+					await this.vault.adapter.readBinary(backupPath),
+				)) !== hash
 			) {
-				throw new Error("Written backup could not be verified by size");
+				// Discard only the incomplete copy created by this attempt.
+				if (backupStat?.type === "file") {
+					await this.vault.adapter.remove(backupPath).catch(() => {});
+				}
+				throw new Error("Written backup could not be verified");
 			}
-			logger.info(`Backed up overwritten local file to: ${backupPath}`);
+			logger.info("Verified protective copy");
 			return backupPath;
 		} catch (error) {
 			const failure = new OperationFailure(
@@ -585,10 +894,7 @@ export class VaultAdapter {
 		assertActive: () => void = () => {},
 	): Promise<number> {
 		assertActive();
-		const configDir = this.app.vault.configDir;
-		const backupDir = obsidianNormalize(
-			`${configDir}/plugins/yandex-disk-sync/overwritten`,
-		);
+		const backupDir = this.copyDirectory();
 		if (!(await this.vault.adapter.exists(backupDir))) {
 			return 0;
 		}
@@ -606,12 +912,12 @@ export class VaultAdapter {
 						removed++;
 					} else {
 						logger.warn(
-							`System trash is unavailable; preserving stale backup ${backupPath}`,
+							"System trash is unavailable, preserving stale backup",
 						);
 					}
 				}
 			} catch (e) {
-				logger.warn(`Failed to remove stale backup ${backupPath}:`, {
+				logger.warn("Failed to remove stale backup", {
 					error: e,
 				});
 			}
@@ -651,63 +957,43 @@ export class VaultAdapter {
 	 * Get metadata of synchronizable files; strict snapshots fail on any unreadable file.
 	 */
 	async getAllFileMetadata(
-		failOnReadError = false,
+		unavailable?: Map<string, unknown>,
 	): Promise<Map<string, FileMetadata>> {
-		const files = this.getAllSyncableFiles();
-		const metadata = new Map<string, FileMetadata>();
-
-		// Process files in parallel with concurrency limit
-		const tasks = files.map((file) => async () => {
-			const path = file.path;
-			try {
-				const content = await this.vault.readBinary(file);
-				const sha256 = await computeSha256(content);
-				if (file.path !== path || this.getFile(path) !== file) {
+		const paths = await this.listSyncablePaths(unavailable);
+		const tasks = paths.map(
+			(path) => async (): Promise<[string, FileMetadata]> => {
+				const file = this.getFile(path);
+				const stat = file?.stat ?? (await this.statExact(path));
+				if (!stat || ("type" in stat && stat.type !== "file")) {
 					throw new LocalFileChangedError();
 				}
-
-				return {
-					path: file.path,
-					metadata: {
-						path: file.path,
+				const mtime = stat.mtime;
+				const content = file
+					? await this.vault.readBinary(file)
+					: await this.vault.adapter.readBinary(path);
+				const sha256 = await computeSha256(content);
+				const latest = file?.stat ?? (await this.statExact(path));
+				if (
+					this.getFile(path) !== file ||
+					!latest ||
+					latest.mtime !== mtime ||
+					latest.size !== content.byteLength ||
+					("type" in latest && latest.type !== "file")
+				) {
+					throw new LocalFileChangedError();
+				}
+				return [
+					path,
+					{
+						path,
 						sha256,
-						size: file.stat.size,
-						mtime: file.stat.mtime,
+						size: content.byteLength,
+						mtime,
 						syncedAt: 0,
 					},
-				};
-			} catch (e) {
-				if (failOnReadError) {
-					if (file.path !== path || this.getFile(path) !== file) {
-						throw new LocalFileChangedError();
-					}
-					throw e;
-				}
-				logger.warn(`Failed to get file metadata: ${file.path}`, {
-					error: e,
-				});
-				return null;
-			}
-		});
-
-		// Use higher concurrency for CPU-bound operations
-		const results = await runWithConcurrency(tasks, 10);
-
-		// Collect results into map
-		for (const result of results) {
-			if (result) {
-				metadata.set(result.path, result.metadata);
-			}
-		}
-
-		return metadata;
-	}
-
-	/**
-	 * Get file modification time
-	 */
-	getFileMtime(path: string): number | null {
-		const file = this.getFile(path);
-		return file ? file.stat.mtime : null;
+				];
+			},
+		);
+		return new Map(await runWithConcurrency(tasks, 10));
 	}
 }

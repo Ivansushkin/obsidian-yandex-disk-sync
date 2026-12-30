@@ -64,6 +64,7 @@ export function collectReplayedDeletions(
 		const file = canonical.files[mutation.path];
 		if (
 			mutation.type === "delete-file" &&
+			deps.fileOperations.vaultAdapter.shouldSync(mutation.path) &&
 			mutation.epoch === canonical.epoch &&
 			mutation.seq > applied &&
 			file &&
@@ -196,19 +197,23 @@ export async function prepareRecreationVersions(
 				sha256: winner.sha256,
 			};
 			const bytes = await deps.fileOperations.vaultAdapter.readFile(path);
-			if ((await computeSha256(bytes)) !== put.sha256) {
+			const snapshot = {
+				content: bytes,
+				sha256: await computeSha256(bytes),
+			};
+			if (snapshot.sha256 !== put.sha256) {
 				throw new Error("Recreated local file changed after selection");
 			}
 			plan.copyPath =
 				await reconcileConflictSettlement.preserveLocalConflictCopy(
 					deps.syncReconciliation,
 					path,
-					bytes,
+					snapshot,
 				);
 			await reconcileConflictSettlement.uploadCausalConflictCopy(
 				deps.syncReconciliation,
 				plan.copyPath,
-				bytes,
+				snapshot,
 			);
 			canonical.files[path] = { ...published };
 		} else {
@@ -218,7 +223,7 @@ export async function prepareRecreationVersions(
 			if (physical) {
 				plan.verifiedPhysical = {
 					fingerprint: physical.fingerprint,
-					sha256: await computeSha256(physical.content),
+					sha256: physical.sha256,
 				};
 			}
 			deps.indexManager.updateRemoteFile(path, {
@@ -312,14 +317,8 @@ export async function commitRecreatedFiles(
 			await fileOperations.applyDownloadedContent(
 				deps.fileOperations,
 				path,
-				winner.snapshot.content,
-				{
-					expectedSha256: plan.published.sha256,
-					remoteFingerprint: getPhysicalResourceFingerprint(
-						winner.snapshot.resource,
-					),
-					serverMtime: Date.parse(winner.snapshot.resource.modified),
-				},
+				winner.snapshot,
+				{ expectedSha256: plan.published.sha256 },
 				plan.put.sha256,
 			);
 			result.conflicts++;
@@ -361,7 +360,7 @@ async function applyLockedRecreation(
 		} else {
 			const snapshot = await read();
 			resource = snapshot?.resource ?? null;
-			physicalSha = snapshot && (await computeSha256(snapshot.content));
+			physicalSha = snapshot?.sha256 ?? null;
 		}
 	}
 	if (plan.foreign) {
@@ -416,15 +415,12 @@ async function applyLockedRecreation(
 				await assertActive();
 				const snapshot = await read();
 				await assertActive();
-				return (
-					!!snapshot &&
-					(await computeSha256(snapshot.content)) === sha
-				);
+				return !!snapshot && snapshot.sha256 === sha;
 			},
 		);
 		const snapshot = await read();
 		resource = snapshot?.resource ?? null;
-		physicalSha = snapshot && (await computeSha256(snapshot.content));
+		physicalSha = snapshot?.sha256 ?? null;
 	}
 	if (!resource || physicalSha !== sha) {
 		throw new RemoteIndexConcurrentModificationError(

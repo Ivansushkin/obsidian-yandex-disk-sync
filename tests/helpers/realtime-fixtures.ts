@@ -144,10 +144,14 @@ export class MemoryIndex extends IndexManager {
 	beforeCanonicalRead?: () => void;
 
 	constructor(deviceId = "device-a", epoch = "epoch-a") {
-		super({} as YandexDiskClient, {} as VaultAdapter, {
-			...DEFAULT_SETTINGS,
-			deviceId,
-		});
+		super(
+			{} as YandexDiskClient,
+			{ shouldSync: () => true } as unknown as VaultAdapter,
+			{
+				...DEFAULT_SETTINGS,
+				deviceId,
+			},
+		);
 		const state = this as unknown as {
 			remoteIndex: SyncIndex;
 			loadedRemoteIndex: SyncIndex;

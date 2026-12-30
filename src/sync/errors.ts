@@ -29,6 +29,7 @@ import {
 	IndexEpochMismatchError,
 	InvalidCurrentIndexError,
 	LegacyIndexFormatError,
+	LocalFolderBlocksFileError,
 	PortablePathCollisionError,
 	RemoteMaintenanceActiveError,
 	UnreadableRemoteIndexError,
@@ -112,6 +113,17 @@ export function createSyncFailure(
 	error: unknown,
 	context: FailureContext,
 ): OperationFailure {
+	const blockingFolder = findErrorCause(
+		error,
+		(candidate) => candidate instanceof LocalFolderBlocksFileError,
+	);
+	if (blockingFolder) {
+		return new OperationFailure(
+			error,
+			{ ...context, path: blockingFolder.path },
+			{ category: "safety", code: "local-folder-blocks-file" },
+		);
+	}
 	const code =
 		error instanceof Error ? classifyDomainError(error) : undefined;
 	return new OperationFailure(

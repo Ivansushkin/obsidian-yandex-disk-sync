@@ -2,8 +2,8 @@ import type { YandexDiskClient } from "../api/yandex-client";
 import type { VaultAdapter } from "../api/vault-adapter";
 import { computeSha256, computeSha256FromString } from "../utils/hash-utils";
 import {
-	isForcePluginPath,
 	isLegacyPluginDataPath,
+	isSyncStorage,
 	toLocalPath,
 } from "../utils/path-utils";
 
@@ -16,6 +16,7 @@ export interface BackupSnapshot {
 	files: BackupSnapshotFile[];
 	totalSize: number;
 	digest: string;
+	identities: { path: string; size: number; sha256: string }[];
 }
 
 /** Capture the exact logical bytes that a local-vault backup protects. */
@@ -42,9 +43,9 @@ async function captureLogicalVault(
 ): Promise<BackupSnapshot> {
 	const paths = fullForce
 		? (await vaultAdapter.getForceTree(true)).files
-		: [...vaultAdapter.getAllSyncableFiles()]
-				.sort((left, right) => left.path.localeCompare(right.path))
-				.map((file) => file.path);
+		: (await vaultAdapter.listSyncablePaths()).sort((a, b) =>
+				a.localeCompare(b),
+			);
 	return await captureSnapshot(
 		"logical-vault",
 		paths,
@@ -88,25 +89,24 @@ async function captureRemoteRaw(
 	files?: BackupSnapshotFile[],
 	forceConfigDir?: string,
 ): Promise<BackupSnapshot> {
+	const includeRawPath = (path: string) => {
+		const relative = toLocalPath(path, remotePath);
+		return (
+			relative !== ".backup" &&
+			!relative.startsWith(".backup/") &&
+			(forceConfigDir === undefined ||
+				!isSyncStorage(relative, forceConfigDir))
+		);
+	};
 	const resources = await yandexClient.getResourcesRecursive(
 		remotePath,
 		true,
 		4,
 		false,
-		forceConfigDir
-			? (path) => {
-					const relative = toLocalPath(path, remotePath);
-					return (
-						relative !== ".backup" &&
-						!relative.startsWith(".backup/") &&
-						!isLegacyPluginDataPath(relative) &&
-						!isForcePluginPath(relative, forceConfigDir)
-					);
-				}
-			: undefined,
+		forceConfigDir === undefined ? undefined : includeRawPath,
 	);
 	if (
-		!forceConfigDir &&
+		forceConfigDir === undefined &&
 		resources.some((resource) =>
 			isLegacyPluginDataPath(toLocalPath(resource.path, remotePath)),
 		)
@@ -116,13 +116,10 @@ async function captureRemoteRaw(
 		);
 	}
 	const remoteFiles = resources
-		.filter((resource) => {
-			if (resource.type !== "file") {
-				return false;
-			}
-			const relative = toLocalPath(resource.path, remotePath);
-			return relative !== ".backup" && !relative.startsWith(".backup/");
-		})
+		.filter(
+			(resource) =>
+				resource.type === "file" && includeRawPath(resource.path),
+		)
 		.sort((left, right) => left.path.localeCompare(right.path));
 	return await captureSnapshot(
 		"remote-raw",
@@ -141,7 +138,7 @@ async function captureSnapshot(
 	files?: BackupSnapshotFile[],
 	toSnapshotPath: (path: string) => string = (path) => path,
 ): Promise<BackupSnapshot> {
-	const identities: { path: string; size: number; sha256: string }[] = [];
+	const identities: BackupSnapshot["identities"] = [];
 	for (const sourcePath of paths) {
 		const path = toSnapshotPath(sourcePath);
 		let content: ArrayBuffer | undefined = await readFile(sourcePath);
@@ -153,6 +150,7 @@ async function captureSnapshot(
 	}
 	return {
 		files: files ?? [],
+		identities,
 		totalSize: identities.reduce((total, file) => total + file.size, 0),
 		digest: await computeSha256FromString(
 			JSON.stringify({ kind, files: identities }),

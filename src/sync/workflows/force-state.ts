@@ -1,10 +1,22 @@
-import { validateEncryptionModeDescriptor } from "../canonical/schema";
-import { assertForcePath, isRootIndexLockPath } from "../../utils/path-utils";
+import { parseEncryptionManifest } from "../../crypto/manifest-schema";
+import { isJsonRecord } from "../../utils/record-utils";
+import {
+	validateEncryptionModeDescriptor,
+	validateUploadIntents,
+} from "../canonical/schema";
+import {
+	assertForcePath,
+	isRootIndexLockPath,
+	shouldTraverseSyncDirectory,
+} from "../../utils/path-utils";
+import { validScope, isReplacementPath } from "../../crypto/replacement";
 import type {
+	EncryptionReplacementScope,
 	EncryptionManifest,
 	EncryptionModeDescriptor,
 	FileMetadata,
 	IndexMaintenanceCleanupAction,
+	UploadIntent,
 } from "../../types";
 import { assertSafeTransitionPath } from "../../crypto/encryption-transition";
 
@@ -18,6 +30,23 @@ export interface ForceSourceFile {
 	mtime: number;
 	rawPath: string;
 	fingerprint: string | null;
+}
+
+/** Destination identities are local only and never grant authority to widen a purge. */
+export interface ForceTargetEvidence {
+	path: string;
+	rawPath: string;
+	location: "local" | "remote";
+	kind: "file" | "dir" | "absent";
+	sha256: string | null;
+}
+export interface ForceSafety {
+	format: "force-safety-v1";
+	selection: EncryptionReplacementScope;
+	originalManifest: string | null;
+	manifestInstalled: boolean;
+	narrowed: boolean;
+	targets: ForceTargetEvidence[];
 }
 
 /** Direct replacement progress is local; no locks or payload files are created remotely. */
@@ -34,8 +63,22 @@ export interface DirectForceCheckpoint {
 	pendingFiles: string[];
 	pendingDirectories: string[];
 	canonicalReset: boolean;
+	/** Old writes can still arrive, but cannot authorize a dispatch in this epoch. */
+	uploadIntents?: UploadIntent[];
 	/** This deletion cover was prepared with the vault-trash policy. */
 	trashExcluded?: true;
+	safety?: ForceSafety;
+}
+
+/** Only remote root lock files may be removed without destination evidence. */
+export function isForceIndexLock(
+	action: DirectForceCheckpoint["pendingDeletes"][number],
+): boolean {
+	return (
+		action.location === "remote" &&
+		action.kind === "file" &&
+		isRootIndexLockPath(action.path)
+	);
 }
 
 /** Durable source identities and authority; credentials remain exclusively in local plugin data. */
@@ -191,7 +234,7 @@ export function assertForceRecovery(
 		throw new Error("Invalid Force authority");
 	}
 	const rawPaths = new Set<string>();
-	const paths = new Set<string>();
+	const paths = new Map<string, ForceSourceFile>();
 	for (const file of state.source) {
 		assertPath(file.path);
 		assertPath(file.rawPath);
@@ -207,8 +250,53 @@ export function assertForceRecovery(
 		) {
 			throw new Error("Invalid Force source manifest");
 		}
-		paths.add(file.path);
+		paths.set(file.path, file);
 		rawPaths.add(file.rawPath);
+	}
+	const direct = state.direct;
+	if (direct?.safety) {
+		const { selection, targets } = direct.safety;
+		const location = state.direction === "from_remote" ? "local" : "remote";
+		const directories = new Set(
+			direct.directories.map((item) => item.path),
+		);
+		const traversable = (path: string) =>
+			shouldTraverseSyncDirectory(
+				path,
+				selection.syncPatterns,
+				selection.excludePatterns,
+				selection.syncDotObsidian,
+				selection.configDir,
+				selection.hiddenPatternMode === "explicit",
+			);
+		const evidence = new Map(targets.map((item) => [item.rawPath, item]));
+		if (
+			state.source.some(
+				(file) => !isReplacementPath(file.path, selection),
+			) ||
+			direct.directories.some((dir) => !traversable(dir.path)) ||
+			direct.pendingFiles.some((path) => !paths.has(path)) ||
+			direct.pendingDirectories.some((path) => !directories.has(path)) ||
+			targets.some(
+				(item) =>
+					item.location !== location ||
+					(location === "local" && item.path !== item.rawPath) ||
+					(item.kind === "dir" ||
+					(item.kind === "absent" && directories.has(item.path))
+						? !traversable(item.path)
+						: !isReplacementPath(item.path, selection)),
+			) ||
+			direct.pendingDeletes.some(
+				(item) =>
+					!isForceIndexLock(item) &&
+					(item.location !== location ||
+						evidence.get(item.path)?.kind !== item.kind),
+			)
+		) {
+			throw new Error(
+				"Force checkpoint does not match the saved selection",
+			);
+		}
 	}
 	if (
 		!state.targetHashes ||
@@ -224,7 +312,7 @@ export function assertForceRecovery(
 		}
 	}
 	for (const [path, metadata] of Object.entries(state.files)) {
-		const source = state.source.find((file) => file.path === path);
+		const source = paths.get(path);
 		if (
 			!source ||
 			!metadata ||
@@ -273,6 +361,53 @@ function assertDirectCheckpoint(
 		"pendingDirectories",
 		"canonicalReset",
 	];
+	if (state?.uploadIntents !== undefined) {
+		keys.push("uploadIntents");
+		validateUploadIntents(state.uploadIntents, 0);
+	}
+	if (state?.safety !== undefined) {
+		keys.push("safety");
+		const safety = state.safety;
+		if (
+			!safety ||
+			safety.format !== "force-safety-v1" ||
+			Object.keys(safety).length !== 6 ||
+			typeof safety.narrowed !== "boolean" ||
+			!validScope(safety.selection) ||
+			safety.selection.configDir !== state.configDir ||
+			!(
+				safety.originalManifest === null ||
+				(typeof safety.originalManifest === "string" &&
+					/^[a-f0-9]{64}$/.test(safety.originalManifest))
+			) ||
+			typeof safety.manifestInstalled !== "boolean" ||
+			!Array.isArray(safety.targets)
+		) {
+			throw new Error("Invalid Force safety checkpoint");
+		}
+		const seen = new Set<string>();
+		for (const target of safety.targets) {
+			if (
+				!target ||
+				Object.keys(target).length !== 5 ||
+				!["local", "remote"].includes(target.location) ||
+				!["file", "dir", "absent"].includes(target.kind) ||
+				(target.kind === "file"
+					? typeof target.sha256 !== "string" ||
+						!/^[a-f0-9]{64}$/.test(target.sha256)
+					: target.sha256 !== null)
+			) {
+				throw new Error("Invalid Force target");
+			}
+			assertForcePath(target.path);
+			assertForcePath(target.rawPath);
+			const key = target.location + ":" + target.rawPath;
+			if (seen.has(key)) {
+				throw new Error("Duplicate Force target");
+			}
+			seen.add(key);
+		}
+	}
 	if (state?.trashExcluded === true) {
 		keys.push("trashExcluded");
 	}
@@ -330,55 +465,21 @@ function assertForceManifest(state: ForceRecovery): void {
 		return;
 	}
 	if (
-		!manifest ||
+		!isJsonRecord(manifest) ||
 		!state.password ||
-		manifest.format !== "encryption-manifest" ||
-		manifest.profileId !== "hardened" ||
-		manifest.state !== "enabled" ||
-		manifest.salt !== state.target.salt ||
-		manifest.verifier !== state.target.verifier ||
-		manifest.revision !== state.target.revision ||
-		!Number.isFinite(manifest.updatedAt) ||
-		typeof manifest.updatedBy !== "string" ||
-		!manifest.updatedBy ||
-		Object.keys(manifest).length !== 12 ||
-		!matchesParameters(manifest.kdf, {
-			name: "PBKDF2",
-			hash: "SHA-256",
-			iterations: 600000,
-		}) ||
-		!matchesParameters(manifest.keySchedule, {
-			name: "HKDF",
-			hash: "SHA-256",
-		}) ||
-		!matchesParameters(manifest.cipher, {
-			name: "AES-GCM",
-			keyLength: 256,
-			ivLength: 12,
-		}) ||
-		!matchesParameters(manifest.filenameCipher, {
-			name: "AES-SIV",
-			keyLength: 512,
-			encoding: "base64url",
-			aad: "obsidian-yandex-disk-sync:filename",
-		})
+		"transition" in manifest
 	) {
 		throw new Error("Force manifest parameters are incoherent");
 	}
-}
-
-function matchesParameters(
-	value: unknown,
-	expected: Record<string, unknown>,
-): boolean {
-	return (
-		!!value &&
-		typeof value === "object" &&
-		Object.keys(value).length === Object.keys(expected).length &&
-		Object.entries(expected).every(
-			([key, entry]) => (value as Record<string, unknown>)[key] === entry,
-		)
-	);
+	const parsed = parseEncryptionManifest(manifest);
+	if (
+		parsed.state !== "enabled" ||
+		parsed.salt !== state.target.salt ||
+		parsed.verifier !== state.target.verifier ||
+		parsed.revision !== state.target.revision
+	) {
+		throw new Error("Force manifest parameters are incoherent");
+	}
 }
 
 /** Uncertain Force state requires explicit recovery rather than encryption authentication. */

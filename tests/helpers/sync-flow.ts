@@ -3,6 +3,7 @@ import type { TestContext } from "node:test";
 import { App, TFile, TFolder, type RequestUrlParam } from "obsidian";
 import { YandexDiskClient } from "../../src/api/yandex-client";
 import { VaultAdapter } from "../../src/api/vault-adapter";
+import { UploadJournal } from "../../src/sync/local/pending-uploads";
 import { IndexManager } from "../../src/sync/canonical/manager";
 import { BackupManager } from "../../src/backup/backup-manager";
 import { EncryptionManager } from "../../src/crypto/encryption-manager";
@@ -25,6 +26,7 @@ import {
 	DEFAULT_SETTINGS,
 	type LocalSyncState,
 	type PendingMutation,
+	type PendingUpload,
 	type PendingPhysicalAction,
 	type SyncIndex,
 } from "../../src/types";
@@ -41,6 +43,16 @@ import { isProtectedPath, toLocalPath } from "../../src/utils/path-utils";
 export const bytes = (value: string) => new TextEncoder().encode(value).buffer;
 const parent = (path: string) =>
 	path.slice(0, Math.max(0, path.lastIndexOf("/")));
+
+/** A definite refusal before the synthetic provider stores a body. */
+export class UploadRefused extends Error {
+	constructor(
+		message: string,
+		readonly status: 403 | 507 = 403,
+	) {
+		super(message);
+	}
+}
 
 /** Synthetic HTTP storage: only transport is replaced, never commits or codecs. */
 export class MemoryDisk {
@@ -118,7 +130,32 @@ export class MemoryDisk {
 			};
 		}
 		if (!accepted) {
-			await this.beforeRequest?.(method, endpoint, path);
+			// This hook runs before Disk accepts a body. Model explicit rejections
+			// separately from an interrupted response (afterRequest or request).
+			try {
+				await this.beforeRequest?.(method, endpoint, path);
+			} catch (error) {
+				if (
+					endpoint !== "/upload" ||
+					method !== "PUT" ||
+					!(error instanceof UploadRefused)
+				) {
+					throw error;
+				}
+				return {
+					status: error.status,
+					json: {
+						error:
+							error.status === 403
+								? "DiskForbiddenError"
+								: "DiskInsufficientStorageError",
+						description: error.message,
+					},
+					arrayBuffer: new ArrayBuffer(0),
+					text: "",
+					headers: {},
+				};
+			}
 		}
 		if (!accepted && this.asyncOperations?.(method, endpoint, path)) {
 			const id = crypto.randomUUID();
@@ -332,6 +369,14 @@ export class MemoryVault {
 			return this.files.get(path)!.slice(0);
 		},
 		remove: async (path: string) => this.remove(path),
+		copy: async (from: string, to: string) => {
+			const content = await this.adapter.readBinary(from);
+			if (this.entries.has(to)) {
+				throw new Error("Target already exists");
+			}
+			this.put(to, content, false);
+		},
+		trashLocal: async (path: string) => this.rename(path, `.trash/${path}`),
 		rmdir: async (path: string, recursive: boolean) => {
 			const contents = await this.adapter.list(path);
 			if (
@@ -485,6 +530,7 @@ export class MemoryVault {
 export interface SavedDevice {
 	localState: LocalSyncState;
 	pendingMutations: PendingMutation[];
+	pendingUploads?: PendingUpload[];
 	pendingPhysicalActions: PendingPhysicalAction[];
 	pendingWatcherEvents: DeferredWatcherEvent[];
 }
@@ -560,6 +606,9 @@ export function device(
 	if (saved) {
 		index.loadLocalIndexFromData(saved.localState);
 		index.loadPendingMutations(saved.pendingMutations);
+		for (const item of saved.pendingUploads ?? []) {
+			index.uploadStore.stageUpload(item);
+		}
 		index.loadPendingPhysicalActions(saved.pendingPhysicalActions);
 	}
 	let crashed = false;
@@ -583,6 +632,7 @@ export function device(
 		if (crashed) {
 			return;
 		}
+		const pendingUploads = index.uploadStore.getPendingUploads();
 		const snapshot = JSON.parse(
 			JSON.stringify({
 				localState: {
@@ -590,6 +640,7 @@ export function device(
 					...observation?.state,
 				},
 				pendingMutations: index.getPendingMutations(),
+				...(pendingUploads.length ? { pendingUploads } : {}),
 				pendingPhysicalActions: index.getPendingPhysicalActions(),
 				pendingWatcherEvents: watcher.getDeferredEvents(),
 			}),
@@ -602,6 +653,7 @@ export function device(
 			observation?.publish();
 		}
 	};
+	client.setUploadJournal(new UploadJournal(client, index, persist));
 	engine.setIndexSaveCallback(persist);
 	watcher.setPersistCallback(persist);
 	engine.onSyncPrepare((c) => watcher.prepareForSync(c));
@@ -720,10 +772,7 @@ export function device(
 				"No orphan physical files",
 			);
 			assert.deepEqual(
-				adapter
-					.getAllSyncableFiles()
-					.map((file) => file.path)
-					.sort(),
+				(await adapter.listSyncablePaths()).sort(),
 				Object.keys(expected).sort(),
 				"No orphan local files",
 			);
@@ -801,6 +850,7 @@ export async function runConfirmedForce(
 		assert.ok(
 			archive.backupName && archive.sha256 && archive.snapshotDigest,
 		);
+		plan.archiveHashes = archive.archiveHashes;
 		plan.recovery.backupProof = {
 			name: archive.backupName,
 			sha256: archive.sha256,

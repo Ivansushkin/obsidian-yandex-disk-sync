@@ -2,9 +2,12 @@ import type {
 	EncryptionEpochAdoption,
 	EncryptionReplacement,
 	EncryptionReplacementScope,
+	YandexDiskSyncSettings,
 } from "../types";
+import { sameIndexValue } from "../sync/canonical/transaction-rules";
 import { InvalidCurrentIndexError } from "../sync/canonical/errors";
 import {
+	hasHiddenSegment,
 	isProtectedPath,
 	isVaultTrashPath,
 	normalizePath,
@@ -60,17 +63,94 @@ export function validateLocalReplacementReceive(value: unknown): void {
 	}
 }
 
+const HIDDEN_EXCLUSIONS = [".*", ".*/**", "**/.*", "**/.*/**"];
+
+/** Resume an older selection only if the new local choice merely excludes hidden paths. */
+export function canResumeSelection(
+	saved: EncryptionReplacementScope,
+	current: EncryptionReplacementScope,
+): boolean {
+	return (
+		sameIndexValue(saved, current) ||
+		(!current.hiddenPatternMode &&
+			!current.syncDotObsidian &&
+			sameIndexValue(
+				{
+					...saved,
+					syncDotObsidian: false,
+					excludePatterns: [
+						...saved.excludePatterns,
+						...HIDDEN_EXCLUSIONS,
+					],
+				},
+				current,
+			))
+	);
+}
+
+/** Keep implicit exclusions only for legacy selections that cannot opt in by pattern. */
+export function freezeSelection(
+	settings: YandexDiskSyncSettings,
+	configDir: string,
+): EncryptionReplacementScope {
+	const explicit = settings.hiddenPatternMode === "explicit";
+	return {
+		...(explicit ? { hiddenPatternMode: "explicit" as const } : {}),
+		configDir,
+		syncPatterns: [...settings.syncPatterns],
+		excludePatterns:
+			explicit || settings.syncHiddenFiles
+				? [...settings.excludePatterns]
+				: [...settings.excludePatterns, ...HIDDEN_EXCLUSIONS],
+		syncDotObsidian: settings.syncHiddenFiles,
+	};
+}
+
+/** Undo only the dot exclusions appended by freezeSelection, preserving the user's own filters. */
+export function restoreForceSelection(scope: EncryptionReplacementScope) {
+	const excludePatterns = scope.excludePatterns.slice();
+	if (!scope.hiddenPatternMode && !scope.syncDotObsidian) {
+		if (
+			!sameIndexValue(
+				excludePatterns.slice(-HIDDEN_EXCLUSIONS.length),
+				HIDDEN_EXCLUSIONS,
+			)
+		) {
+			throw new Error(
+				"Cannot restore an unverified hidden file selection",
+			);
+		}
+		excludePatterns.splice(-HIDDEN_EXCLUSIONS.length);
+	}
+	return {
+		hiddenPatternMode: scope.hiddenPatternMode ?? ("legacy" as const),
+		syncHiddenFiles: scope.syncDotObsidian,
+		hiddenSyncPromptPending: false,
+		syncPatterns: scope.syncPatterns.slice(),
+		excludePatterns,
+	};
+}
+
 /** Apply the same frozen selection on the owner and returning devices. */
 export function isReplacementPath(
 	path: string,
 	scope: EncryptionReplacementScope,
 ): boolean {
+	// Historical scopes used the boolean only for the active config folder.
+	if (
+		!scope.hiddenPatternMode &&
+		!scope.syncDotObsidian &&
+		(path === scope.configDir || path.startsWith(scope.configDir + "/"))
+	) {
+		return false;
+	}
 	return shouldSyncFile(
 		path,
 		scope.syncPatterns,
 		scope.excludePatterns,
-		scope.syncDotObsidian,
+		!scope.hiddenPatternMode || scope.syncDotObsidian,
 		scope.configDir,
+		scope.hiddenPatternMode === "explicit",
 	);
 }
 
@@ -98,11 +178,15 @@ function validPaths(value: unknown): value is string[] {
 	);
 }
 
-function validScope(value: unknown): value is EncryptionReplacementScope {
+export function validScope(
+	value: unknown,
+): value is EncryptionReplacementScope {
 	return (
 		isJsonRecord(value) &&
 		Object.keys(value).sort().join() ===
-			"configDir,excludePatterns,syncDotObsidian,syncPatterns" &&
+			(value.hiddenPatternMode === "explicit"
+				? "configDir,excludePatterns,hiddenPatternMode,syncDotObsidian,syncPatterns"
+				: "configDir,excludePatterns,syncDotObsidian,syncPatterns") &&
 		Array.isArray(value.syncPatterns) &&
 		value.syncPatterns.every((p) => typeof p === "string") &&
 		Array.isArray(value.excludePatterns) &&
@@ -191,6 +275,28 @@ export function validateEncryptionEpochAdoption(
 	}
 }
 
+/** A restricted selection can strand late hidden files under the previous key. */
+export function mayExcludeHiddenFiles(
+	scope: EncryptionReplacementScope,
+): boolean {
+	return (
+		!scope.syncDotObsidian ||
+		!!scope.excludePatterns.length ||
+		(!!scope.syncPatterns.length && !scope.syncPatterns.includes("**"))
+	);
+}
+
+/** Excluded user files under the old key would be unreadable after a later hidden-file opt-in. */
+export function isHiddenUserFile(
+	path: string,
+	scope: EncryptionReplacementScope,
+): boolean {
+	return (
+		(hasHiddenSegment(path) || path.startsWith(scope.configDir + "/")) &&
+		shouldSyncFile(path, [], [], true, scope.configDir)
+	);
+}
+
 /** Prove complete filter coverage conservatively before deleting a whole directory. */
 export function isReplacementSubtree(
 	path: string,
@@ -213,6 +319,8 @@ export function isReplacementSubtree(
 	if (
 		isVaultTrashPath(path) ||
 		!included ||
+		// The general glob may leave hidden children outside a partially selected tree.
+		(scope.hiddenPatternMode === "explicit" && !scope.syncDotObsidian) ||
 		(!scope.syncDotObsidian &&
 			(inside(path, scope.configDir) || inside(scope.configDir, path)))
 	) {

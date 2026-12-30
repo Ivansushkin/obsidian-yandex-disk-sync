@@ -266,6 +266,37 @@ test("persisted actor and queue survive missing installation cache but reject a 
 				);
 			}
 		}
+		const cache = new Map<string, string>();
+		Object.defineProperty(globalThis, "localStorage", {
+			configurable: true,
+			value: {
+				getItem: (key: string) => cache.get(key) ?? null,
+				setItem: (key: string, value: string) => cache.set(key, value),
+			},
+		});
+		const copy = harness().plugin;
+		copy.loadData = async () => ({
+			format: "plugin-data",
+			settings: {
+				...DEFAULT_SETTINGS,
+				remotePath: "vault",
+				deviceId: "original",
+			},
+			localState: {
+				...createEmptyLocalState("original"),
+				nextMutationSeq: 8,
+			},
+			pendingMutations: [],
+			pendingPhysicalActions: [],
+			pendingWatcherEvents: [],
+			encryptionTransition: null,
+		});
+		await copy.loadSettings();
+		const newId = copy.settings.deviceId;
+		assert.ok(newId);
+		assert.notEqual(newId, "original");
+		await copy.loadSettings();
+		assert.equal(copy.settings.deviceId, newId);
 		const fresh = harness();
 		fresh.plugin.loadData = async () => null;
 		await fresh.plugin.loadSettings();

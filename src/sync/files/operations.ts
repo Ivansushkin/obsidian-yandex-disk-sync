@@ -1,5 +1,10 @@
 import { VaultAdapter, LocalFileChangedError } from "../../api/vault-adapter";
-import { YandexDiskClient, isRemoteReadTimeout } from "../../api/yandex-client";
+import {
+	YandexApiError,
+	YandexDiskClient,
+	type StableLogicalFileSnapshot,
+	isRemoteReadTimeout,
+} from "../../api/yandex-client";
 import type {
 	FileMetadata,
 	PendingMutation,
@@ -9,6 +14,7 @@ import type {
 	SyncOperation,
 	SyncPhase,
 	SyncProgress,
+	YandexResource,
 	YandexDiskSyncSettings,
 } from "../../types";
 import { computeSha256 } from "../../utils/hash-utils";
@@ -33,15 +39,21 @@ import {
 	type RemoteAuthorityObservation,
 } from "../canonical/manager";
 import { getPublishedFolderDeletion } from "../canonical/mutation-rules";
-import { PortablePathCollisionError } from "../canonical/errors";
+import {
+	LocalFolderBlocksFileError,
+	PortablePathCollisionError,
+} from "../canonical/errors";
 import {
 	classifyPhysicalDeleteResource,
-	isPhysicalDeleteAuthorized,
+	classifyPhysicalDelete,
 	shouldBackupLocalDelete,
 } from "./action-rules";
 import type { SyncGuardCallback } from "../contracts";
 import { createSyncError } from "../errors";
-import { isConcurrentSyncChange } from "../../errors";
+import {
+	ConcurrentSyncChangeError,
+	isConcurrentSyncChange,
+} from "../../errors";
 export interface Dependencies {
 	canonicalReadSession?: CanonicalReadSession;
 	validationToken?: string;
@@ -72,6 +84,7 @@ export async function uploadFile(
 	snapshot?: { content: ArrayBuffer; sha256: string },
 	beforeAttempt?: () => Promise<void>,
 	confirmAmbiguousResult?: () => Promise<boolean>,
+	overwrite = true,
 ): Promise<void> {
 	const content =
 		snapshot?.content ?? (await deps.vaultAdapter.readFile(path));
@@ -84,6 +97,7 @@ export async function uploadFile(
 		stampRemoteMtime,
 		beforeAttempt,
 		confirmAmbiguousResult,
+		overwrite,
 	);
 	applyUploadedFileMetadata(deps, path, metadata);
 }
@@ -95,29 +109,60 @@ export async function materializeUploadedFile(
 	snapshot: { content: ArrayBuffer; sha256: string },
 	skipFolderCheck: boolean,
 	stampRemoteMtime: boolean,
-	beforeAttempt?: () => Promise<void>,
+	beforeAttempt?: (stage?: "preflight" | "put") => Promise<void>,
 	confirmAmbiguousResult?: () => Promise<boolean>,
+	overwrite = true,
 ): Promise<FileMetadata> {
 	logger.debug(`Uploading file: ${path}`);
-	await deps.yandexClient.uploadFile(
-		joinPath(deps.settings.remotePath, path),
-		snapshot.content,
-		skipFolderCheck,
-		false,
-		true,
-		beforeAttempt,
-		confirmAmbiguousResult,
-	);
-	const remoteStamp = stampRemoteMtime
-		? await fetchRemoteStamp(deps, path)
-		: {};
+	let rawHash: string | void;
+	let stamp: Awaited<ReturnType<typeof fetchRemoteStamp>> = {};
+	try {
+		rawHash = await deps.yandexClient.uploadFile(
+			joinPath(deps.settings.remotePath, path),
+			snapshot.content,
+			skipFolderCheck,
+			false,
+			overwrite,
+			beforeAttempt,
+			confirmAmbiguousResult,
+		);
+		// A metadata GET may already describe a different writer's body.
+		if (stampRemoteMtime && rawHash) {
+			stamp = await fetchRemoteStamp(deps, path, rawHash);
+		}
+	} catch (error) {
+		// A previous exclusive creation can have succeeded before a restart.
+		if (
+			overwrite ||
+			!(error instanceof YandexApiError) ||
+			error.status !== 409 ||
+			!beforeAttempt
+		) {
+			throw error;
+		}
+		const existing = await readUploadedSnapshot(
+			deps,
+			path,
+			snapshot.sha256,
+			beforeAttempt,
+		);
+		if (!existing?.verifiedRawHashAlgorithm) {
+			throw error;
+		}
+		rawHash = existing.verifiedRawSha256 ?? existing.resource.md5;
+		const modified = Date.parse(existing.resource.modified);
+		if (Number.isFinite(modified)) {
+			stamp.remoteMtime = modified;
+		}
+	}
 	return {
 		path,
 		sha256: snapshot.sha256,
 		size: snapshot.content.byteLength,
 		mtime: deps.vaultAdapter.getFileMtime(path) || Date.now(),
 		syncedAt: Date.now(),
-		...remoteStamp,
+		remoteFingerprint: rawHash || undefined,
+		...stamp,
 	};
 }
 
@@ -129,6 +174,24 @@ export async function confirmUploadedSnapshot(
 	assertAuthority: () => Promise<void>,
 	validationToken?: string,
 ): Promise<boolean> {
+	return !!(await readUploadedSnapshot(
+		deps,
+		path,
+		sha256,
+		assertAuthority,
+		validationToken,
+	));
+}
+
+/** Bind the receipt and physical stamp to the same guarded read. */
+export async function readUploadedSnapshot(
+	deps: Dependencies,
+	path: string,
+	sha256: string,
+	assertAuthority: () => Promise<void>,
+	validationToken?: string,
+	expectedResource?: YandexResource,
+) {
 	const before = await deps.getSyncGuardResult(validationToken);
 	if (before.blockReason) {
 		throw new Error(before.blockReason);
@@ -136,6 +199,7 @@ export async function confirmUploadedSnapshot(
 	await assertAuthority();
 	const snapshot = await deps.yandexClient.downloadStableLogicalFile(
 		joinPath(deps.settings.remotePath, path),
+		expectedResource,
 	);
 	await assertAuthority();
 	const after = await deps.getSyncGuardResult(
@@ -144,9 +208,7 @@ export async function confirmUploadedSnapshot(
 	if (after.blockReason) {
 		throw new Error(after.blockReason);
 	}
-	return (
-		snapshot !== null && (await computeSha256(snapshot.content)) === sha256
-	);
+	return snapshot && snapshot.sha256 === sha256 ? snapshot : null;
 }
 
 /** Publish metadata only after a realtime upload is still causally current. */
@@ -228,13 +290,7 @@ export async function downloadFile(
 	if (selection && !listed) {
 		throw new Error("Remote file was absent from the full sync listing");
 	}
-	let stamp: { serverMtime?: number; remoteFingerprint?: string | null } = {
-		serverMtime,
-		remoteFingerprint: listed
-			? (listed.remoteFingerprint ?? null)
-			: undefined,
-	};
-	let content: ArrayBuffer;
+	let content: ArrayBuffer | StableLogicalFileSnapshot;
 	if (listed && (!publishedSha || selection?.requireStableDownload)) {
 		const snapshot =
 			await deps.yandexClient.downloadStableLogicalFile(remotePath);
@@ -246,13 +302,7 @@ export async function downloadFile(
 				"Remote file bytes could not be verified before recovery",
 			);
 		}
-		content = snapshot.content;
-		stamp = {
-			serverMtime: Date.parse(snapshot.resource.modified),
-			remoteFingerprint: getPhysicalResourceFingerprint(
-				snapshot.resource,
-			),
-		};
+		content = snapshot;
 	} else {
 		content = await deps.yandexClient.downloadFile(remotePath);
 	}
@@ -260,7 +310,13 @@ export async function downloadFile(
 		deps,
 		path,
 		content,
-		{ ...stamp, expectedSha256: publishedSha },
+		{
+			serverMtime,
+			remoteFingerprint: listed
+				? (listed.remoteFingerprint ?? null)
+				: undefined,
+			expectedSha256: publishedSha,
+		},
 		localSha,
 		folderSurvivorGuard(deps.indexManager, path, selection?.folderSurvivor),
 	);
@@ -271,7 +327,7 @@ export async function readLocalDownloadIdentity(
 	deps: Dependencies,
 	path: string,
 ): Promise<string | null> {
-	return deps.vaultAdapter.fileExists(path)
+	return (await deps.vaultAdapter.fileExists(path))
 		? await computeSha256(await deps.vaultAdapter.readFile(path))
 		: null;
 }
@@ -302,6 +358,11 @@ export function assertPortableLocalTree(
 			local?.folders,
 		)
 	) {
+		const folders = new Set(local?.folders);
+		const exact = paths.find((path) => folders.has(path));
+		if (exact) {
+			throw new LocalFolderBlocksFileError(exact);
+		}
 		throw new PortablePathCollisionError();
 	}
 }
@@ -310,16 +371,22 @@ export function assertPortableLocalTree(
 export async function applyDownloadedContent(
 	deps: Dependencies,
 	path: string,
-	content: ArrayBuffer,
+	download: ArrayBuffer | StableLogicalFileSnapshot,
 	verified?: {
 		expectedSha256?: string;
+		/** A conflict file already published and verified on Disk. */
+		retainedConflictPath?: string;
 		serverMtime?: number;
 		remoteFingerprint?: string | null;
 	},
 	expectedLocalSha?: string | null,
 	validateAuthority?: () => Promise<void>,
+	hasPortableCollision?: (path: string) => boolean,
 ): Promise<void> {
-	const sha256 = await computeSha256(content);
+	const { content, sha256 } =
+		"content" in download
+			? download
+			: { content: download, sha256: await computeSha256(download) };
 	if (
 		verified?.expectedSha256 !== undefined &&
 		sha256 !== verified.expectedSha256
@@ -337,13 +404,14 @@ export async function applyDownloadedContent(
 	await assertDownloadLocalUnchanged(deps, path, expected);
 
 	const localIndexMeta = deps.indexManager.getLocalIndex().files[path];
-	if (deps.vaultAdapter.fileExists(path)) {
+	if (await deps.vaultAdapter.fileExists(path)) {
 		const existing = await deps.vaultAdapter.readFile(path);
 		const existingSha = await computeSha256(existing);
 		const published = deps.indexManager.getRemoteIndex().files[path];
 		// An external write can replace the last published copy before its author returns.
 		if (
 			existingSha !== sha256 &&
+			(!verified?.retainedConflictPath || existingSha !== expected) &&
 			(existingSha !== localIndexMeta?.sha256 ||
 				localIndexMeta?.lastModifiedBy === deps.settings.deviceId ||
 				(published &&
@@ -355,12 +423,26 @@ export async function applyDownloadedContent(
 	}
 
 	await assertDownloadLocalUnchanged(deps, path, expected);
-	assertPortableLocalTree(deps, [path]);
+	if (!hasPortableCollision) {
+		assertPortableLocalTree(deps, [path]);
+	} else if (hasPortableCollision(path)) {
+		assertPortableLocalTree(deps, [path]);
+		throw new PortablePathCollisionError();
+	}
 	await deps.vaultAdapter.writeFile(path, content, {
+		hasPortableCollision,
+		incomingSha256: sha256,
 		expectedSha256: expected,
 		validateBeforeWrite: async () => {
 			await deps.indexManager.assertRemoteScope();
 			await validateAuthority?.();
+			if (verified?.retainedConflictPath && expected) {
+				await assertDownloadLocalUnchanged(
+					deps,
+					verified.retainedConflictPath,
+					expected,
+				);
+			}
 		},
 		beforeWrite: () => deps.expectWatcherEvent(path, "upload"),
 	});
@@ -368,13 +450,21 @@ export async function applyDownloadedContent(
 	// Update indexes
 	const mtime = deps.vaultAdapter.getFileMtime(path) || Date.now();
 	const remoteStamp =
-		verified && verified.remoteFingerprint !== undefined
+		"resource" in download
 			? {
-					remoteMtime: verified.serverMtime,
-					remoteFingerprint: verified.remoteFingerprint ?? undefined,
+					remoteMtime: Date.parse(download.resource.modified),
+					remoteFingerprint:
+						getPhysicalResourceFingerprint(download.resource) ??
+						undefined,
 				}
-			: await fetchRemoteStamp(deps, path);
-	const remoteMtime = verified?.serverMtime ?? remoteStamp.remoteMtime;
+			: verified && verified.remoteFingerprint !== undefined
+				? {
+						remoteMtime: verified.serverMtime,
+						remoteFingerprint:
+							verified.remoteFingerprint ?? undefined,
+					}
+				: await fetchRemoteStamp(deps, path);
+	const remoteMtime = remoteStamp.remoteMtime ?? verified?.serverMtime;
 
 	const metadata: FileMetadata = {
 		path,
@@ -419,6 +509,7 @@ export async function applyDownloadedContent(
 export async function fetchRemoteStamp(
 	deps: Dependencies,
 	path: string,
+	expectedRawHash?: string,
 ): Promise<{
 	remoteMtime?: number;
 	remoteFingerprint?: string;
@@ -426,7 +517,10 @@ export async function fetchRemoteStamp(
 	try {
 		const remotePath = joinPath(deps.settings.remotePath, path);
 		const resource = await deps.yandexClient.getLogicalResource(remotePath);
-		if (!resource) {
+		if (
+			!resource ||
+			(expectedRawHash && resource.sha256 !== expectedRawHash)
+		) {
 			return {};
 		}
 		const ts = new Date(resource.modified).getTime();
@@ -464,31 +558,36 @@ export async function deleteRemoteFile(
 		if (canonical.maintenance) {
 			throw new PhysicalActionStopped("deferred");
 		}
-		if (!isPhysicalDeleteAuthorized(action, canonical)) {
-			const waitsForTarget =
-				action.origin === "rejected-upload" &&
-				action.epoch === canonical.epoch &&
-				canonical.files[path] === undefined &&
-				action.targetPath !== undefined &&
-				canonical.files[action.targetPath] === undefined;
-			if (!waitsForTarget) {
+		const decision = classifyPhysicalDelete(action, canonical);
+		if (decision !== "authorized") {
+			if (decision === "cancelled") {
 				deps.indexManager.completePhysicalAction(action.id);
 			}
-			throw new PhysicalActionStopped(
-				waitsForTarget ? "deferred" : "cancelled",
-			);
+			throw new PhysicalActionStopped(decision);
 		}
 		const resource = await deps.yandexClient.getLogicalResource(remotePath);
 		if (!resource) {
 			deps.indexManager.completePhysicalAction(action.id);
 			throw new PhysicalActionStopped("completed");
 		}
+		const identity = classifyPhysicalDeleteResource(
+			action.expectedFingerprint,
+			resource,
+		);
 		if (
-			classifyPhysicalDeleteResource(
-				action.expectedFingerprint,
-				resource,
-			) !== "match"
+			identity === "mismatch" &&
+			action.origin === "folder-delete" &&
+			getPublishedFolderDeletion(
+				path,
+				canonical.files[path],
+				canonical.folderTombstones,
+			)
 		) {
+			// Retire only the obsolete physical DELETE. Full sync verifies the surviving bytes against the folder tombstone.
+			deps.indexManager.completePhysicalAction(action.id);
+			throw new PhysicalActionStopped("cancelled");
+		}
+		if (identity !== "match") {
 			throw new PhysicalActionStopped("deferred");
 		}
 	};
@@ -523,6 +622,7 @@ export async function deleteLocalFile(
 	validateAuthority?: () => Promise<void>,
 ): Promise<PhysicalActionOutcome> {
 	const physicalAction = requirePhysicalAction(deps, "delete-local", path);
+	const receivingReset = physicalAction.origin === "force-reset";
 	const actionContext = {
 		...getPhysicalActionLogContext(physicalAction, path),
 		expectedChangedRevision: physicalAction.expectedChangedRevision,
@@ -530,8 +630,26 @@ export async function deleteLocalFile(
 		path,
 	};
 	logger.info("Local physical deletion started", actionContext);
+	const classify = (index: SyncIndex) => {
+		const decision = classifyPhysicalDelete(physicalAction, index);
+		if (
+			receivingReset &&
+			(decision !== "authorized" ||
+				index.files[path] ||
+				index.maintenance)
+		) {
+			throw new ConcurrentSyncChangeError(
+				"Replacement changed before local removal",
+			);
+		}
+		return decision;
+	};
 	const canonical = await deps.indexManager.readCanonicalIndex();
-	if (!isPhysicalDeleteAuthorized(physicalAction, canonical)) {
+	const decision = classify(canonical);
+	if (decision === "deferred") {
+		return decision;
+	}
+	if (decision === "cancelled") {
 		deps.indexManager.completePhysicalAction(physicalAction.id);
 		logger.warn("Cancelled obsolete local deletion", {
 			...actionContext,
@@ -545,8 +663,9 @@ export async function deleteLocalFile(
 
 	const expected = await readLocalDownloadIdentity(deps, path);
 	const baseline = deps.indexManager.getLocalIndex().files[path];
+	// A reset records the planned local bytes, not proof that the user previously synced them.
 	const baselineSha256 =
-		physicalAction.baselineSha256 ??
+		(receivingReset ? undefined : physicalAction.baselineSha256) ??
 		(physicalAction.origin === "rejected-upload"
 			? undefined
 			: baseline?.sha256);
@@ -562,7 +681,7 @@ export async function deleteLocalFile(
 		deps.indexManager.completePhysicalAction(physicalAction.id);
 		return "cancelled";
 	}
-	if (deps.vaultAdapter.fileExists(path)) {
+	if (await deps.vaultAdapter.fileExists(path)) {
 		try {
 			const content = await deps.vaultAdapter.readFile(path);
 			const sha256 = await computeSha256(content);
@@ -579,11 +698,28 @@ export async function deleteLocalFile(
 			);
 		}
 	}
+	if (receivingReset) {
+		if (expected !== physicalAction.baselineSha256) {
+			return "deferred";
+		}
+		const guard = await deps.getSyncGuardResult(deps.validationToken);
+		if (guard.blockReason) {
+			throw new Error(guard.blockReason);
+		}
+		if (
+			await deps.yandexClient.getLogicalResource(
+				joinPath(deps.settings.remotePath, path),
+			)
+		) {
+			throw new ConcurrentSyncChangeError("Replacement path reappeared");
+		}
+	}
 	const latest = await deps.indexManager.readCanonicalIndex();
-	if (
-		!isPhysicalDeleteAuthorized(physicalAction, latest) ||
-		folderEditSurvives(latest)
-	) {
+	const afterBackup = classify(latest);
+	if (afterBackup === "deferred") {
+		return afterBackup;
+	}
+	if (afterBackup === "cancelled" || folderEditSurvives(latest)) {
 		deps.indexManager.completePhysicalAction(physicalAction.id);
 		return "cancelled";
 	}
@@ -593,6 +729,7 @@ export async function deleteLocalFile(
 		return "deferred";
 	}
 	assertObserved();
+	deps.canonicalReadSession?.assertCurrent();
 	if (expected === null) {
 		deps.indexManager.completePhysicalAction(physicalAction.id);
 		return "completed";
@@ -603,8 +740,11 @@ export async function deleteLocalFile(
 	} finally {
 		release?.();
 	}
-	if (deps.vaultAdapter.fileExists(path)) {
+	if (await deps.vaultAdapter.fileExists(path)) {
 		throw new Error(`Local deletion of ${path} was not confirmed`);
+	}
+	if (receivingReset) {
+		deps.indexManager.removeFromLocalIndex(path);
 	}
 	deps.indexManager.completePhysicalAction(physicalAction.id);
 	logger.info("Local physical deletion confirmed", actionContext);
@@ -802,6 +942,7 @@ export async function executeOperationsParallel(
 							assertAuthority,
 							guard.validationToken,
 						),
+					Boolean(op.remoteMeta),
 				);
 				break;
 			}
@@ -823,6 +964,11 @@ export async function executeOperationsParallel(
 					outcome = await deleteRemoteFile(deps, op.path);
 				}
 				break;
+		}
+		if (outcome === "cancelled" && op.folderTombstonePath) {
+			throw new ConcurrentSyncChangeError(
+				"Folder child changed during physical cleanup",
+			);
 		}
 		if (outcome === "deferred") {
 			throw new Error("Physical action remains unresolved");

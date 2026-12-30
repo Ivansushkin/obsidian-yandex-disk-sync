@@ -35,10 +35,7 @@ export interface CanonicalMergeInput {
 	baseRevision: number;
 	mode: CanonicalMergeMode;
 	completedMoveIds: ReadonlySet<string>;
-	putBaselines: readonly Pick<
-		PendingMutation,
-		"type" | "path" | "baselineSha256"
-	>[];
+	pendingMutations: readonly PendingMutation[];
 }
 
 export interface RejectedCanonicalPut {
@@ -230,9 +227,32 @@ export function mergeDesiredIndex(
 	}
 
 	const putBaselines = new Map<string, string | undefined>();
-	for (const mutation of input.putBaselines) {
+	let changedPaths: PathAncestryIndex | undefined;
+	for (const mutation of input.pendingMutations) {
 		if (mutation.type === "put") {
 			putBaselines.set(mutation.path, mutation.baselineSha256);
+		}
+		if (
+			mutation.type !== "delete-folder" ||
+			latest.revision === loadedBase.revision ||
+			mutation.epoch !== latest.epoch ||
+			mutation.seq <= (latest.appliedMutationSeq[deviceId] ?? 0) ||
+			mutation.seq > (desiredIndex.appliedMutationSeq[deviceId] ?? 0)
+		) {
+			continue;
+		}
+		// Re-scan before acknowledging a deletion whose child selection became stale.
+		changedPaths ??= new PathAncestryIndex(
+			Object.keys(latest.files).filter(
+				(path) =>
+					(latest.files[path]?.changedRevision ?? 0) >
+					loadedBase.revision,
+			),
+		);
+		if (changedPaths.get(mutation.path.replace(/\/+$/, ""))?.size) {
+			throw new RemoteIndexConcurrentModificationError(
+				"Folder contents changed before deletion",
+			);
 		}
 	}
 

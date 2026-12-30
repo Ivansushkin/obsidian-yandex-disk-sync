@@ -1,4 +1,5 @@
 import type { StartupReadSession } from "../sync/canonical/manager";
+import { UploadPendingError } from "../errors";
 import { ForceRecoveryPendingError } from "../sync/workflows/force-state";
 import { t } from "../i18n/index";
 import type { IndexMaintenance, RemoteEncryptionManifest } from "../types";
@@ -6,7 +7,11 @@ import { logger } from "../utils/logger";
 import { computeSha256 } from "../utils/hash-utils";
 import { sameIndexValue } from "../sync/canonical/transaction-rules";
 import { joinPath, toLocalPath } from "../utils/path-utils";
-import { isPreservedRawPath } from "./replacement";
+import {
+	isHiddenUserFile,
+	isPreservedRawPath,
+	isReplacementPath,
+} from "./replacement";
 import { UnreadableRemoteIndexError } from "../sync/canonical/errors";
 import type { EncryptionContext } from "./context";
 import { type EncryptionCodec } from "./encryption";
@@ -298,7 +303,7 @@ export class EncryptionRecovery {
 		}
 	}
 
-	/** Retire a final-save checkpoint only after proving a completed, unchanged source tree. */
+	/** Retire only a stable source checkpoint, without acquiring remote cleanup authority. */
 	private async assertCompletedSourceRollback(
 		transition: LocalEncryptionTransition,
 	): Promise<void> {
@@ -312,17 +317,16 @@ export class EncryptionRecovery {
 				"Completed source rollback has no matching canonical authority",
 			);
 		}
-		const snapshots = await this.context.index.getRemoteRawFileSnapshots();
-		const sourcePaths = new Set(transition.sourceRawPaths);
-		if (
-			snapshots.length !== sourcePaths.size ||
-			snapshots.some(
-				({ path, fingerprint }) =>
-					!sourcePaths.has(path) ||
-					transition.sourceFingerprints[path] !== fingerprint,
-			)
-		) {
-			throw new Error("Completed source rollback physical tree changed");
+		// Before target planning there was no file to roll back. A peer can
+		// legitimately advance both the source revision and its physical tree.
+		const unclaimed =
+			transition.phase === "prepared" &&
+			transition.replacement?.sourceEpoch === current.epoch &&
+			transition.replacement.deletions.length === 0 &&
+			Object.keys(transition.targetRawByLogicalPath).length === 0 &&
+			Object.keys(transition.targetFingerprints).length === 0;
+		if (!unclaimed) {
+			await this.assertOriginalSourceFiles(transition);
 		}
 		const latest = await this.context.index.readCanonicalIndex();
 		if (
@@ -343,8 +347,60 @@ export class EncryptionRecovery {
 		});
 	}
 
+	/** Verify every original object. An authenticated excluded arrival can itself have caused rollback. */
+	private async assertOriginalSourceFiles(
+		transition: LocalEncryptionTransition,
+	): Promise<void> {
+		const snapshots = await this.context.index.getRemoteRawFileSnapshots();
+		const sourcePaths = new Set(transition.sourceRawPaths);
+		const scope = transition.replacement?.scope;
+		const source = transition.source.enabled && this.context.getService();
+		for (const { path, fingerprint } of snapshots) {
+			if (sourcePaths.delete(path)) {
+				if (transition.sourceFingerprints[path] !== fingerprint) {
+					throw new Error(
+						"Completed source rollback physical tree changed",
+					);
+				}
+				continue;
+			}
+			if (source && scope) {
+				const logical =
+					await this.context.client.decodePhysicalUserPath(
+						path,
+						source,
+					);
+				if (
+					isHiddenUserFile(logical, scope) &&
+					!isReplacementPath(logical, scope)
+				) {
+					const snapshot =
+						await this.context.client.downloadStableRawFile(
+							joinPath(
+								this.context.getSettings().remotePath,
+								path,
+							),
+						);
+					if (snapshot) {
+						await source.decrypt(snapshot.raw);
+						continue;
+					}
+				}
+			}
+			throw new Error("Completed source rollback physical tree changed");
+		}
+		if (sourcePaths.size) {
+			throw new Error("Completed source rollback physical tree changed");
+		}
+	}
+
 	async recoverEncryptionTransition(): Promise<void> {
 		const transition = this.context.getTransition();
+		// In-session recovery can run before the next maintenance admission
+		// has settled a delayed upload. No target may be retired in that gap.
+		if (transition && this.context.index.uploadStore.hasPendingUploads()) {
+			throw new UploadPendingError();
+		}
 		if (!transition?.replacement) {
 			return this.recoverTransition();
 		}
@@ -494,9 +550,18 @@ export class EncryptionRecovery {
 				);
 			}
 			let targetPresent = false;
-			for (const logicalPath of Object.keys(
+			for (const [logicalPath, rawPath] of Object.entries(
 				transition.targetRawByLogicalPath,
 			)) {
+				// A plaintext name and matching content cannot prove that our
+				// exclusive create won. Roll back only confirmed writes.
+				if (
+					transition.replacement &&
+					!targetService &&
+					!transition.targetFingerprints[rawPath]
+				) {
+					continue;
+				}
 				const metadata =
 					transition.referenceFiles?.[logicalPath] ??
 					this.context.index.getRemoteIndex().files[logicalPath];
